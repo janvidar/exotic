@@ -1,3 +1,9 @@
-libexotic.so
+*.o
+*.a
+libexotic.so*
 exotic
+exotic.pc
 testme*
+build/
+build-*/
+tests/build/

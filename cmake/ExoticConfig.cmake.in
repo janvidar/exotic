@@ -1,0 +1,19 @@
+#
+# CMake package configuration for exotic.
+# SPDX-License-Identifier: MIT
+#
+#   find_package(Exotic REQUIRED)
+#   exotic_add_tests(mytests SOURCES test_magic.tcc LIBRARIES magic DISCOVER)
+#
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/ExoticTargets.cmake")
+
+# Only MODE GENERATE and MODE STANDALONE need these.
+set_and_check(EXOTIC_BINDIR "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+set(EXOTIC_GENERATOR "${EXOTIC_BINDIR}/exotic")
+set(EXOTIC_DISCOVER_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/ExoticDiscoverTests.cmake")
+
+include("${CMAKE_CURRENT_LIST_DIR}/ExoticHelpers.cmake")
+
+check_required_components(Exotic)

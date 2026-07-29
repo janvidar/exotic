@@ -1,78 +1,90 @@
  #
 ## exotic - extatic.org test infrastructure
 ## Copyright (c) 2007, Jan Vidar Krey <janvidar@extatic.org>
+## SPDX-License-Identifier: MIT
  #
 
-VERSION   := 0.4
-CFLAGS    += -fPIC -DVERSION=\"$(VERSION)\" -g
+VERSION   := 0.5.0
+SOVERSION := 1
+
 PREFIX    ?= /usr/local
+DESTDIR   ?=
+CFLAGS    += -DVERSION=\"$(VERSION)\" -g
+PICFLAGS  := -fPIC
+AR        ?= ar
+RANLIB    ?= ranlib
+INSTALL   ?= install
 
-DATE=$(shell date)
+exotic_LIBNAME    := libexotic.so
+exotic_STATICNAME := libexotic.a
+exotic_MAINNAME   := libexotic_main.a
 
-exotic_LIBNAME := libexotic.so
-exotic_SOURCES := src/autotest.c
-exotic_OBJECTS := src/autotest.o
-	
-.PHONY: all clear
+.PHONY: all clean check test install uninstall
 
-all: $(exotic_LIBNAME) exotic
+all: $(exotic_LIBNAME) $(exotic_STATICNAME) $(exotic_MAINNAME) exotic exotic.pc
 
-$(exotic_LIBNAME): $(exotic_OBJECTS)
-	$(CC) -shared -Wl,-soname,$(exotic_LIBNAME) -o $(exotic_LIBNAME) $^ -g
+# -- library ----------------------------------------------------------------
 
-exotic_pre: src/skel_exotic
-	@cat $^ | sed s/__VERSION__/$(VERSION)/ | sed s/__DATE__/"$(DATE)"/ > $@
+src/autotest.o: src/autotest.c src/autotest.h
+	$(CC) $(CFLAGS) $(PICFLAGS) -c -o $@ $<
 
-exotic_standalone_autotest: exotic_pre src/autotest.h src/autotest.c
-	@cat $< > $@ && \
-	echo "sub standalone_include_exotic_h {" >> $@ && \
-	echo "print '" >> $@  && \
-	cat src/autotest.h | sed "s/'/\\\'/g" >> $@ && \
-	echo "'; }" >> $@  && \
-	echo "sub standalone_include_exotic_c {" >> $@ && \
-	echo "print '" >> $@  && \
-	cat src/autotest.c | sed "s/'/\\\'/g" | sed 's/VERSION/\"\$${version}\"/g' >> $@  && \
-	echo >> $@  && \
-	echo "static void exotic_version() {" >> $@  && \
-	echo "	printf(\"exotic $(VERSION)-standalone\\\n\\\n\");" >> $@  && \
-	echo "	printf(\"Copyright (C) 2007 Jan Vidar Krey, janvidar@extatic.org\\\n\");" >> $@ && \
-	echo "	printf(\"This is free software with ABSOLUTELY NO WARRANTY.\\\n\\\n\");" >> $@ && \
-	echo "}" >> $@ && \
-	echo "'; }" >> $@ && \
-	echo >> $@
-	@rm $<
+src/autotest.static.o: src/autotest.c src/autotest.h
+	$(CC) $(CFLAGS) -c -o $@ $<
 
-exotic: exotic_standalone_autotest
-	@mv $< $@
-	@chmod 755 $@
+src/exotic_main.o: src/exotic_main.c src/autotest.h
+	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/autotest.o: src/autotest.c
+$(exotic_LIBNAME): src/autotest.o
+	$(CC) -shared -Wl,-soname,$(exotic_LIBNAME).$(SOVERSION) -o $@ $^ -g
 
-clean:
-	@$(RM) *.o src/*.o core
-	@$(RM) $(exotic_LIBNAME) exotic testme*
+$(exotic_STATICNAME): src/autotest.static.o
+	$(AR) rc $@ $^
+	$(RANLIB) $@
+
+$(exotic_MAINNAME): src/exotic_main.o
+	$(AR) rc $@ $^
+	$(RANLIB) $@
+
+# -- generator --------------------------------------------------------------
+
+exotic: src/skel_exotic.in src/autotest.h src/autotest.c bin/mkexotic.sh
+	@sh bin/mkexotic.sh src/skel_exotic.in $(VERSION) src/autotest.h src/autotest.c $@
+	@perl -c $@ 2>/dev/null || { echo "generated $@ does not compile"; exit 1; }
+
+exotic.pc: exotic.pc.in
+	@sed -e 's|@PREFIX@|$(PREFIX)|g' -e 's|@VERSION@|$(VERSION)|g' $< > $@
+
+# -- tests ------------------------------------------------------------------
+
+check: all
+	@sh tests/run_tests.sh
+
+test: check
+
+# -- install ----------------------------------------------------------------
 
 install: all
-	@mkdir -p $(PREFIX)/include/exotic/
-	@mkdir -p $(PREFIX)/bin/
-	@mkdir -p $(PREFIX)/lib/
-	@cp src/autotest.h $(PREFIX)/include/exotic/exotic.h
-	@cp exotic $(PREFIX)/bin
-	@cp $(exotic_LIBNAME) $(PREFIX)/src/$(exotic_LIBNAME).$(VERSION)
-	@./bin/install_lib.sh $(exotic_LIBNAME) $(VERSION) $(PREFIX)
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/lib/pkgconfig
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/include/exotic
+	$(INSTALL) -m 644 src/autotest.h $(DESTDIR)$(PREFIX)/include/exotic/exotic.h
+	$(INSTALL) -m 755 exotic $(DESTDIR)$(PREFIX)/bin/exotic
+	$(INSTALL) -m 644 $(exotic_STATICNAME) $(DESTDIR)$(PREFIX)/lib/
+	$(INSTALL) -m 644 $(exotic_MAINNAME) $(DESTDIR)$(PREFIX)/lib/
+	$(INSTALL) -m 644 exotic.pc $(DESTDIR)$(PREFIX)/lib/pkgconfig/
+	@sh bin/install_lib.sh $(exotic_LIBNAME) $(VERSION) $(SOVERSION) $(DESTDIR)$(PREFIX)
 
-testme.tcc: all
-	@echo "EXO_TEST(pass, { return 1; });" > testme.tcc
-	@echo "EXO_TEST(fail, { return 1; });" >> testme.tcc
+uninstall:
+	$(RM) $(DESTDIR)$(PREFIX)/bin/exotic
+	$(RM) $(DESTDIR)$(PREFIX)/include/exotic/exotic.h
+	$(RM) $(DESTDIR)$(PREFIX)/lib/$(exotic_STATICNAME)
+	$(RM) $(DESTDIR)$(PREFIX)/lib/$(exotic_MAINNAME)
+	$(RM) $(DESTDIR)$(PREFIX)/lib/pkgconfig/exotic.pc
+	$(RM) $(DESTDIR)$(PREFIX)/lib/$(exotic_LIBNAME)*
+	@rmdir $(DESTDIR)$(PREFIX)/include/exotic 2>/dev/null || true
 
-testme_standalone: testme.tcc
-	./exotic --standalone testme.tcc > $@.c
-	$(CC) -o $@ $@.c
-	./$@
-
-testme: testme.tcc
-	./exotic testme.tcc > $@.c
-	$(CC) -o $@ $@.c -L. -lexotic
-	./$@
-
-test: testme test
+clean:
+	$(RM) src/*.o core
+	$(RM) $(exotic_LIBNAME) $(exotic_STATICNAME) $(exotic_MAINNAME)
+	$(RM) exotic exotic.pc
+	$(RM) -r tests/build

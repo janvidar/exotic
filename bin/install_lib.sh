@@ -1,17 +1,26 @@
 #!/bin/sh
+#
+# Installs a versioned shared library together with its development and soname
+# symlinks.
+#
+# SPDX-License-Identifier: MIT
 
-if [ $# -lt 3 ]; then
-	echo "Usage: ./install_lib.sh [lib] [version] [target_dir]"
-	exit
+set -eu
+
+if [ $# -lt 4 ]; then
+	echo "Usage: ./install_lib.sh [lib] [version] [soversion] [target_dir]"
+	exit 2
 fi
 
-TARGET=$3/lib
-VERSION=$2
 LIBRARY=$1
-SUBVERSION=`echo ${VERSION} | tr "." " " | cut -f 1 -d " "`
+VERSION=$2
+SOVERSION=$3
+TARGET=$4/lib
 
-cp ${LIBRARY} ${TARGET}/${LIBRARY}.${VERSION}
-cd ${TARGET}
-ln -sf ${LIBRARY}.${VERSION} ${LIBRARY}
-ln -sf ${LIBRARY}.${VERSION} ${LIBRARY}.${SUBVERSION}
+mkdir -p "${TARGET}"
+cp "${LIBRARY}" "${TARGET}/${LIBRARY}.${VERSION}"
 
+# ${LIBRARY}.${SOVERSION} is what DT_NEEDED records; ${LIBRARY} is the
+# development symlink the linker resolves -l against.
+ln -sf "${LIBRARY}.${VERSION}" "${TARGET}/${LIBRARY}.${SOVERSION}"
+ln -sf "${LIBRARY}.${SOVERSION}" "${TARGET}/${LIBRARY}"

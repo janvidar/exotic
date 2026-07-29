@@ -1,0 +1,59 @@
+#
+# exotic's own tests, which double as a check that the CMake integration works.
+# SPDX-License-Identifier: MIT
+#
+
+enable_language(CXX)
+
+# The default path: .tcc files compiled directly, tests register themselves,
+# and every EXO_TEST becomes its own CTest entry.
+exotic_add_tests(exotic_auto_tests
+	SOURCES
+		one_test.tcc
+		commas.tcc
+		comments.tcc
+	DISCOVER)
+
+# The same sources through the code generator.
+exotic_add_tests(exotic_generated_tests
+	SOURCES
+		one_test.tcc
+		commas.tcc
+		comments.tcc
+	MODE GENERATE
+	PREFIX generated.
+	DISCOVER)
+
+# Standalone: no library at all.
+exotic_add_tests(exotic_standalone_tests
+	SOURCES commas.tcc
+	MODE STANDALONE
+	PREFIX standalone.)
+
+exotic_add_tests(exotic_cpp_tests
+	SOURCES cpp_tests.tcc
+	LANGUAGE CXX
+	DISCOVER)
+
+# Deliberately failing, so it is built but not registered as a passing test.
+exotic_add_tests(exotic_failing_tests
+	SOURCES failing.tcc
+	NO_CTEST)
+
+# The failing binary must report exactly the tests that fail.
+add_test(NAME expected_failures
+	COMMAND exotic_failing_tests failing_returns_false failing_assertion)
+set_tests_properties(expected_failures PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME expected_pass_among_failures
+	COMMAND exotic_failing_tests passing_among_failures)
+
+# The shell suite covers the parts CTest cannot: generator diagnostics, exit
+# codes, crash handling and output formats.  It drives the Makefile build in the
+# source tree, so it only makes sense when exotic is the project being built.
+find_program(EXOTIC_SH_EXECUTABLE sh)
+if(EXOTIC_SH_EXECUTABLE AND exotic_IS_TOP_LEVEL)
+	add_test(NAME exotic_self_test
+		COMMAND "${EXOTIC_SH_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_tests.sh"
+		WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+endif()

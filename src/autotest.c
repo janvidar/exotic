@@ -1,39 +1,267 @@
 /*
  * Exotic - C/C++ source code testing
  * Copyright (c) 2007, Jan Vidar Krey
+ *
+ * SPDX-License-Identifier: MIT
  */
 
-#include <sys/types.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <signal.h>
+#include <time.h>
+#include <errno.h>
 
-static void exotic_version();
+#if defined(__unix__) || defined(__unix) || (defined(__APPLE__) && defined(__MACH__))
+#  include <unistd.h>
+#  include <sys/wait.h>
+#  define EXOTIC_HAVE_POSIX 1
+#endif
 
+/*
+ * In standalone mode the generator emits the contents of autotest.h ahead of
+ * this file, so there is nothing to include.
+ */
 #ifndef __EXOTIC__STANDALONE__
 #include "autotest.h"
-static void exotic_version()
+#endif
+
+#if !defined(EXOTIC_VERSION)
+#  if defined(VERSION)
+#    define EXOTIC_VERSION VERSION
+#  else
+#    define EXOTIC_VERSION "unknown"
+#  endif
+#endif
+
+static void exotic_version(void)
 {
-	printf("Extatic.org Test Infrastructure: exotic " VERSION "\n\n");
+	printf("Extatic.org Test Infrastructure: exotic " EXOTIC_VERSION "\n\n");
 	printf("Copyright (C) 2007 Jan Vidar Krey, janvidar@extatic.org\n");
 	printf("This is free software with ABSOLUTELY NO WARRANTY.\n\n");
 }
-#endif
+
+#define EXOTIC_MSG_MAX 1024
+
+enum exo_result { exo_not_run = 0, exo_pass, exo_fail, exo_crash };
 
 struct exo_test_data
 {
 	exo_test_t test;
 	char* name;
+	const char* file; /* __FILE__, static storage: not copied */
+	int line;
+	enum exo_result result;
+	char* message;
+	double elapsed;
 	struct exo_test_data* next;
 };
+
+/*
+ * Options added in 0.5.0 are kept here rather than in struct exotic_handle, so
+ * that the handle stays ABI compatible with 0.4.
+ */
+static struct
+{
+	int list_only;
+	int tap;
+	int fork_tests;
+	int sort_by_name;
+	const char* junit_file;
+	const char** filters;
+	int filter_count;
+} exotic_config;
+
+/* Tests registered by the EXO_TEST constructors, before main() runs. */
+static struct exo_test_data* exotic_registry;
+
+/* Failure message recorded by the assertion macros for the running test. */
+static char exotic_message[EXOTIC_MSG_MAX];
+static int exotic_message_set;
+
+/* Identifies the running test if it takes the process down with it. */
+static const char* exotic_running;
+
+
+static char* exotic_strdup(const char* str)
+{
+	size_t len;
+	char* copy;
+
+	if (!str) return NULL;
+
+	len = strlen(str) + 1;
+	copy = (char*) malloc(len);
+	if (!copy)
+	{
+		fprintf(stderr, "exotic: out of memory\n");
+		exit(2);
+	}
+	memcpy(copy, str, len);
+	return copy;
+}
+
+
+/* Glob matcher supporting '*' and '?'. */
+static int exotic_match(const char* pattern, const char* str)
+{
+	const char* star = NULL;
+	const char* retry = str;
+
+	while (*str)
+	{
+		if (*pattern == '?' || *pattern == *str)
+		{
+			pattern++;
+			str++;
+		}
+		else if (*pattern == '*')
+		{
+			star = pattern++;
+			retry = str;
+		}
+		else if (star)
+		{
+			pattern = star + 1;
+			str = ++retry;
+		}
+		else
+		{
+			return 0;
+		}
+	}
+
+	while (*pattern == '*') pattern++;
+	return *pattern == '\0';
+}
+
+
+static int exotic_selected(const char* name)
+{
+	int n;
+
+	if (!exotic_config.filter_count) return 1;
+
+	for (n = 0; n < exotic_config.filter_count; n++)
+	{
+		if (exotic_match(exotic_config.filters[n], name)) return 1;
+	}
+	return 0;
+}
+
+
+void exotic_assert_failed(const char* file, int line, const char* expr)
+{
+	if (exotic_message_set) return; /* keep the first failure */
+
+	snprintf(exotic_message, sizeof(exotic_message), "%s:%d: assertion failed: %s",
+		file ? file : "?", line, expr ? expr : "?");
+	exotic_message_set = 1;
+}
+
+
+void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...)
+{
+	va_list args;
+	int len;
+
+	if (exotic_message_set) return;
+
+	len = snprintf(exotic_message, sizeof(exotic_message), "%s:%d: assertion failed: ",
+		file ? file : "?", line);
+
+	/* snprintf returns what it *would* have written, so clamp before appending. */
+	if (len < 0) len = 0;
+	if (len > EXOTIC_MSG_MAX - 1) len = EXOTIC_MSG_MAX - 1;
+
+	va_start(args, fmt);
+	vsnprintf(exotic_message + len, (size_t) (EXOTIC_MSG_MAX - len), fmt, args);
+	va_end(args);
+
+	exotic_message_set = 1;
+}
+
+
+void exotic_register(exo_test_t test, const char* name, const char* file, int line)
+{
+	struct exo_test_data* entry;
+	struct exo_test_data* tail;
+
+	if (!test || !name) return;
+
+	/* Registering the same test twice is a no-op. */
+	for (entry = exotic_registry; entry; entry = entry->next)
+	{
+		if (entry->test == test) return;
+	}
+
+	entry = (struct exo_test_data*) calloc(1, sizeof(struct exo_test_data));
+	if (!entry)
+	{
+		fprintf(stderr, "exotic: out of memory registering '%s'\n", name);
+		exit(2);
+	}
+
+	entry->test = test;
+	entry->name = exotic_strdup(name);
+	entry->file = file;
+	entry->line = line;
+
+	if (!exotic_registry)
+	{
+		exotic_registry = entry;
+		return;
+	}
+
+	for (tail = exotic_registry; tail->next; tail = tail->next) { }
+	tail->next = entry;
+}
+
+
+static int exotic_before(const struct exo_test_data* a, const struct exo_test_data* b)
+{
+	int cmp;
+
+	if (exotic_config.sort_by_name) return strcmp(a->name, b->name) <= 0;
+
+	/* Constructor order across translation units is unspecified, so order the
+	 * auto-registered tests by where they were written instead. */
+	if (!a->file || !b->file) return 1;
+
+	cmp = strcmp(a->file, b->file);
+	if (cmp != 0) return cmp < 0;
+	return a->line <= b->line;
+}
+
+
+static struct exo_test_data* exotic_sort(struct exo_test_data* list)
+{
+	struct exo_test_data* sorted = NULL;
+
+	while (list)
+	{
+		struct exo_test_data* entry = list;
+		struct exo_test_data** slot = &sorted;
+
+		list = list->next;
+
+		while (*slot && exotic_before(*slot, entry)) slot = &(*slot)->next;
+
+		entry->next = *slot;
+		*slot = entry;
+	}
+
+	return sorted;
+}
 
 
 static void exotic_summary(struct exotic_handle* handle)
 {
-	int total     = handle->pass + handle->fail;
-	int pass_rate = total ? (100*handle->pass / total) : 0;
-	int fail_rate = total ? (100*handle->fail / total) : 0;
-	
+	int total     = (int) (handle->pass + handle->fail);
+	int pass_rate = total ? (int) (100 * handle->pass / total) : 0;
+	int fail_rate = total ? (int) (100 * handle->fail / total) : 0;
+
 	printf("\n");
 	printf("--------------------------------------------\n");
 	printf("Results:\n");
@@ -46,67 +274,158 @@ static void exotic_summary(struct exotic_handle* handle)
 
 static void exotic_help(const char* program)
 {
-	printf("Usage: %s [OPTIONS]\n\n", program);
+	printf("Usage: %s [OPTIONS] [TEST]...\n\n", program);
+	printf("Runs the tests named on the command line, or every test if none are\n");
+	printf("named.  TEST may contain the wildcards '*' and '?'.\n\n");
 	printf("Options:\n");
-	printf("  --help      -h    Show this message\n");
-	printf("  --version   -v    Show version\n");
-	printf("  --summary   -s    show only summary)\n");
-	printf("  --fail      -f    show only test failures\n");
-	printf("  --pass      -p    show only test passes\n");
+	printf("  --help        -h    Show this message\n");
+	printf("  --version     -v    Show version\n");
+	printf("  --summary     -s    Show only summary\n");
+	printf("  --fail        -f    Show only test failures\n");
+	printf("  --pass        -p    Show only test passes\n");
+	printf("  --list-tests  -l    List the test names, one per line, and exit\n");
+	printf("  --filter=GLOB       Run only tests matching GLOB (repeatable)\n");
+	printf("  --tap               Write TAP version 13 to stdout\n");
+	printf("  --junit=FILE        Write a JUnit XML report to FILE\n");
+	printf("  --sort=ORDER        Test order: 'source' (default) or 'name'\n");
+#ifdef EXOTIC_HAVE_POSIX
+	printf("  --fork              Run each test in its own process\n");
+#endif
 	printf("\nExamples:\n");
-	printf("  %s -s -f\n\n", program);
+	printf("  %s -s -f\n", program);
+	printf("  %s --tap 'test_parser_*'\n\n", program);
+}
+
+
+static int exotic_option(const char* arg, const char* name, const char** value)
+{
+	size_t len = strlen(name);
+
+	if (strncmp(arg, name, len) != 0) return 0;
+	if (arg[len] != '=') return 0;
+
+	*value = arg + len + 1;
+	return 1;
 }
 
 
 int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 {
+	const char* program = (argc > 0 && argv && argv[0]) ? argv[0] : "autotest";
+	const char* value;
 	int n;
+
 	if (!handle || !argv) return -1;
-	
+
 	memset(handle, 0, sizeof(struct exotic_handle));
-	
+	memset(&exotic_config, 0, sizeof(exotic_config));
+
+	if (argc > 1)
+	{
+		exotic_config.filters = (const char**) calloc((size_t) argc, sizeof(const char*));
+		if (!exotic_config.filters)
+		{
+			fprintf(stderr, "exotic: out of memory\n");
+			return -1;
+		}
+	}
+
 	for (n = 1; n < argc; n++)
 	{
 		if (!strcmp(argv[n], "-h") || !strcmp(argv[n], "--help"))
 		{
-			exotic_help(argv[0]);
+			exotic_help(program);
 			exit(0);
 		}
-		
+
 		if (!strcmp(argv[n], "-v") || !strcmp(argv[n], "--version"))
 		{
 			exotic_version();
 			exit(0);
 		}
-		
+
 		if (!strcmp(argv[n], "-s") || !strcmp(argv[n], "--summary"))
 		{
 			handle->config_show_summary = cfg_on;
 			continue;
 		}
-		
+
 		if (!strcmp(argv[n], "-f") || !strcmp(argv[n], "--fail"))
 		{
 			handle->config_show_fail = cfg_on;
 			continue;
 		}
-		
+
 		if (!strcmp(argv[n], "-p") || !strcmp(argv[n], "--pass"))
 		{
 			handle->config_show_pass = cfg_on;
 			continue;
 		}
-		
+
+		if (!strcmp(argv[n], "-l") || !strcmp(argv[n], "--list-tests"))
+		{
+			exotic_config.list_only = 1;
+			continue;
+		}
+
+		if (!strcmp(argv[n], "--tap"))
+		{
+			exotic_config.tap = 1;
+			continue;
+		}
+
+		if (!strcmp(argv[n], "--fork"))
+		{
+#ifdef EXOTIC_HAVE_POSIX
+			exotic_config.fork_tests = 1;
+			continue;
+#else
+			fprintf(stderr, "exotic: --fork is not supported on this platform\n");
+			return -1;
+#endif
+		}
+
+		if (exotic_option(argv[n], "--filter", &value))
+		{
+			exotic_config.filters[exotic_config.filter_count++] = value;
+			continue;
+		}
+
+		if (exotic_option(argv[n], "--junit", &value))
+		{
+			exotic_config.junit_file = value;
+			continue;
+		}
+
+		if (exotic_option(argv[n], "--sort", &value))
+		{
+			if (!strcmp(value, "name"))
+			{
+				exotic_config.sort_by_name = 1;
+			}
+			else if (strcmp(value, "source") != 0)
+			{
+				fprintf(stderr, "exotic: unknown sort order: %s\n", value);
+				return -1;
+			}
+			continue;
+		}
+
+		if (argv[n][0] != '-' && argv[n][0] != '\0')
+		{
+			exotic_config.filters[exotic_config.filter_count++] = argv[n];
+			continue;
+		}
+
 		fprintf(stderr, "Unknown argument: %s\n\n", argv[n]);
-		exotic_help(argv[0]);
-		exit(0);
+		exotic_help(program);
+		exit(2);
 	}
-	
+
 	if (handle->config_show_summary == cfg_on)
 	{
 		if (handle->config_show_pass == cfg_default) handle->config_show_pass = cfg_off;
 		if (handle->config_show_fail == cfg_default) handle->config_show_fail = cfg_off;
-	
 	}
 	else if (handle->config_show_pass == cfg_on)
 	{
@@ -116,7 +435,7 @@ int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 	else if (handle->config_show_fail == cfg_on)
 	{
 		if (handle->config_show_summary == cfg_default) handle->config_show_summary = cfg_off;
-		if (handle->config_show_fail    == cfg_default) handle->config_show_fail = cfg_off;
+		if (handle->config_show_pass    == cfg_default) handle->config_show_pass = cfg_off;
 	}
 	else
 	{
@@ -124,30 +443,60 @@ int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 		if (handle->config_show_fail    == cfg_default) handle->config_show_fail = cfg_on;
 		if (handle->config_show_pass    == cfg_default) handle->config_show_pass = cfg_on;
 	}
+
+	/* TAP owns stdout, so the human readable output has to stay out of it. */
+	if (exotic_config.tap)
+	{
+		handle->config_show_summary = cfg_off;
+		handle->config_show_pass = cfg_off;
+		handle->config_show_fail = cfg_off;
+	}
+
+	/* Adopt the tests registered by the EXO_TEST constructors.  handle->current
+	 * has to end up on the tail, since exotic_add_test() appends there. */
+	handle->first = exotic_sort(exotic_registry);
+	exotic_registry = NULL;
+
+	handle->current = handle->first;
+	while (handle->current && handle->current->next)
+		handle->current = handle->current->next;
+
 	return 0;
 }
 
 
 void exotic_add_test(struct exotic_handle* handle, exo_test_t func, const char* name)
 {
+	struct exo_test_data* test;
+
 	if (!handle)
 	{
 		fprintf(stderr, "exotic_add_test: failed, no handle!\n");
-		exit(-1);
+		exit(2);
 	}
-	
-	struct exo_test_data* test = (struct exo_test_data*) malloc(sizeof(struct exo_test_data));
+
+	if (!func || !name)
+	{
+		fprintf(stderr, "exotic_add_test: failed, no test!\n");
+		exit(2);
+	}
+
+	/* The test may already have registered itself via its constructor. */
+	for (test = handle->first; test; test = test->next)
+	{
+		if (test->test == func) return;
+	}
+
+	test = (struct exo_test_data*) calloc(1, sizeof(struct exo_test_data));
 	if (!test)
 	{
 		fprintf(stderr, "exotic_add_test: out of memory!\n");
-		exit(-1);
+		exit(2);
 	}
-	
-	/* Create the test */
-	memset(test, 0, sizeof(struct exo_test_data));
+
 	test->test = func;
-	test->name = strdup(name);
-	
+	test->name = exotic_strdup(name);
+
 	/* Register the test in the handle */
 	if (!handle->first)
 	{
@@ -162,43 +511,341 @@ void exotic_add_test(struct exotic_handle* handle, exo_test_t func, const char* 
 }
 
 
-int exotic_run(struct exotic_handle* handle)
+static void exotic_crash_handler(int signum)
 {
-	struct exo_test_data* tmp = NULL;
-	
-	if (!handle)
+	static const char prefix[] = "\nexotic: fatal signal while running test '";
+	static const char suffix[] = "'\n";
+	const char* name = exotic_running ? exotic_running : "(none)";
+
+#ifdef EXOTIC_HAVE_POSIX
+	/* write() is async-signal-safe, printf() is not. */
+	ssize_t ignored;
+	ignored = write(2, prefix, sizeof(prefix) - 1);
+	ignored = write(2, name, strlen(name));
+	ignored = write(2, suffix, sizeof(suffix) - 1);
+	(void) ignored;
+#else
+	fputs(prefix, stderr);
+	fputs(name, stderr);
+	fputs(suffix, stderr);
+	fflush(stderr);
+#endif
+
+	signal(signum, SIG_DFL);
+	raise(signum);
+}
+
+
+static void exotic_install_handlers(void)
+{
+	signal(SIGSEGV, exotic_crash_handler);
+	signal(SIGABRT, exotic_crash_handler);
+	signal(SIGFPE, exotic_crash_handler);
+	signal(SIGILL, exotic_crash_handler);
+#ifdef SIGBUS
+	signal(SIGBUS, exotic_crash_handler);
+#endif
+}
+
+
+/* Runs the test in this process.  Returns exo_pass or exo_fail. */
+static enum exo_result exotic_invoke(struct exo_test_data* test)
+{
+	int passed;
+
+	exotic_message[0] = '\0';
+	exotic_message_set = 0;
+	exotic_running = test->name;
+
+	passed = test->test();
+
+	exotic_running = NULL;
+
+	if (passed) return exo_pass;
+
+	if (exotic_message_set) test->message = exotic_strdup(exotic_message);
+	return exo_fail;
+}
+
+
+#ifdef EXOTIC_HAVE_POSIX
+/* Runs the test in a child process, so that a crash fails only that test. */
+static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
+{
+	int fds[2];
+	pid_t pid;
+	int status = 0;
+	char buffer[EXOTIC_MSG_MAX];
+	ssize_t got = 0;
+
+	if (pipe(fds) == -1) return exotic_invoke(test);
+
+	pid = fork();
+	if (pid == -1)
 	{
-		fprintf(stderr, "Error: exotic is not initialized\n");
+		close(fds[0]);
+		close(fds[1]);
+		return exotic_invoke(test);
+	}
+
+	if (pid == 0)
+	{
+		enum exo_result result;
+
+		close(fds[0]);
+		result = exotic_invoke(test);
+		if (exotic_message_set)
+		{
+			ssize_t ignored = write(fds[1], exotic_message, strlen(exotic_message));
+			(void) ignored;
+		}
+		close(fds[1]);
+		_exit(result == exo_pass ? 0 : 1);
+	}
+
+	close(fds[1]);
+	got = read(fds[0], buffer, sizeof(buffer) - 1);
+	close(fds[0]);
+
+	if (got > 0)
+	{
+		buffer[got] = '\0';
+		test->message = exotic_strdup(buffer);
+	}
+
+	while (waitpid(pid, &status, 0) == -1)
+	{
+		if (errno == EINTR) continue;
+		break;
+	}
+
+	if (WIFSIGNALED(status))
+	{
+		char note[64];
+		snprintf(note, sizeof(note), "killed by signal %d", WTERMSIG(status));
+		free(test->message);
+		test->message = exotic_strdup(note);
+		return exo_crash;
+	}
+
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return exo_pass;
+	return exo_fail;
+}
+#endif
+
+
+static void exotic_xml_escape(FILE* out, const char* text)
+{
+	if (!text) return;
+
+	for (; *text; text++)
+	{
+		switch (*text)
+		{
+			case '<':  fputs("&lt;", out); break;
+			case '>':  fputs("&gt;", out); break;
+			case '&':  fputs("&amp;", out); break;
+			case '"':  fputs("&quot;", out); break;
+			case '\'': fputs("&apos;", out); break;
+			default:
+				/* XML 1.0 forbids most control characters. */
+				if ((unsigned char) *text < 0x20 && *text != '\t' && *text != '\n')
+					fputc('?', out);
+				else
+					fputc(*text, out);
+				break;
+		}
+	}
+}
+
+
+static int exotic_write_junit(struct exotic_handle* handle, const char* path)
+{
+	struct exo_test_data* test;
+	FILE* out = fopen(path, "w");
+	int total = (int) (handle->pass + handle->fail);
+
+	if (!out)
+	{
+		fprintf(stderr, "exotic: cannot write '%s'\n", path);
 		return -1;
 	}
 
-	handle->current = handle->first;
-	while (handle->current)
+	fprintf(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+	fprintf(out, "<testsuites tests=\"%d\" failures=\"%u\">\n", total, handle->fail);
+	fprintf(out, "\t<testsuite name=\"exotic\" tests=\"%d\" failures=\"%u\" errors=\"0\">\n",
+		total, handle->fail);
+
+	for (test = handle->first; test; test = test->next)
 	{
-		tmp = handle->current;
-		
-		if (handle->current->test()) {
-			if (handle->config_show_pass == cfg_on) printf("* PASS test '%s'\n", tmp->name);
-			handle->pass++;
-		} else {
-			if (handle->config_show_fail == cfg_on) printf("* FAIL test '%s'\n", tmp->name);
-			handle->fail++;
+		if (test->result == exo_not_run) continue;
+
+		fprintf(out, "\t\t<testcase name=\"");
+		exotic_xml_escape(out, test->name);
+		fprintf(out, "\" classname=\"exotic\"");
+		if (test->file)
+		{
+			fprintf(out, " file=\"");
+			exotic_xml_escape(out, test->file);
+			fprintf(out, "\" line=\"%d\"", test->line);
 		}
-		
-		handle->current = handle->current->next;
-		
-		free(tmp->name);
-		free(tmp);
+		fprintf(out, " time=\"%.6f\"", test->elapsed);
+
+		if (test->result == exo_pass)
+		{
+			fprintf(out, "/>\n");
+			continue;
+		}
+
+		fprintf(out, ">\n\t\t\t<failure message=\"");
+		exotic_xml_escape(out, test->message ? test->message : "test returned false");
+		fprintf(out, "\" type=\"%s\">",
+			test->result == exo_crash ? "crash" : "assertion");
+		exotic_xml_escape(out, test->message ? test->message : "test returned false");
+		fprintf(out, "</failure>\n\t\t</testcase>\n");
 	}
-	
+
+	fprintf(out, "\t</testsuite>\n</testsuites>\n");
+
+	if (fclose(out) != 0)
+	{
+		fprintf(stderr, "exotic: error writing '%s'\n", path);
+		return -1;
+	}
+	return 0;
+}
+
+
+static void exotic_free_tests(struct exotic_handle* handle)
+{
+	struct exo_test_data* test = handle->first;
+
+	while (test)
+	{
+		struct exo_test_data* next = test->next;
+		free(test->name);
+		free(test->message);
+		free(test);
+		test = next;
+	}
+
+	handle->first = NULL;
+	handle->current = NULL;
+}
+
+
+int exotic_run(struct exotic_handle* handle)
+{
+	struct exo_test_data* test;
+	int selected = 0;
+	int number = 0;
+	int status = 0;
+
+	if (!handle)
+	{
+		fprintf(stderr, "Error: exotic is not initialized\n");
+		return 2;
+	}
+
+	if (exotic_config.list_only)
+	{
+		for (test = handle->first; test; test = test->next)
+		{
+			if (exotic_selected(test->name)) printf("%s\n", test->name);
+		}
+		exotic_free_tests(handle);
+		return 0;
+	}
+
+	for (test = handle->first; test; test = test->next)
+	{
+		if (exotic_selected(test->name)) selected++;
+	}
+
+	if (exotic_config.tap)
+	{
+		printf("TAP version 13\n");
+		printf("1..%d\n", selected);
+	}
+
+	exotic_install_handlers();
+
+	for (test = handle->first; test; test = test->next)
+	{
+		clock_t started;
+
+		if (!exotic_selected(test->name)) continue;
+
+		/* Flush before running, so that buffered output is not lost if the
+		 * test takes the process down. */
+		fflush(stdout);
+
+		started = clock();
+#ifdef EXOTIC_HAVE_POSIX
+		if (exotic_config.fork_tests)
+			test->result = exotic_invoke_forked(test);
+		else
+			test->result = exotic_invoke(test);
+#else
+		test->result = exotic_invoke(test);
+#endif
+		test->elapsed = (double) (clock() - started) / (double) CLOCKS_PER_SEC;
+
+		number++;
+
+		if (test->result == exo_pass)
+		{
+			handle->pass++;
+			if (exotic_config.tap) printf("ok %d - %s\n", number, test->name);
+			if (handle->config_show_pass == cfg_on)
+				printf("* PASS test '%s'\n", test->name);
+		}
+		else
+		{
+			handle->fail++;
+			if (exotic_config.tap)
+			{
+				printf("not ok %d - %s\n", number, test->name);
+				if (test->message)
+				{
+					printf("  ---\n  message: \"%s\"\n  ...\n", test->message);
+				}
+			}
+			if (handle->config_show_fail == cfg_on)
+			{
+				printf("* FAIL test '%s'\n", test->name);
+				if (test->message) printf("    %s\n", test->message);
+			}
+		}
+	}
+
+	handle->current = NULL;
+
 	if (!handle->first)
 	{
+		/* Exit non-zero: a test binary that runs nothing is a build problem,
+		 * not a pass. */
 		printf("(No tests added)\n");
+		status = 2;
 	}
-	
+	else if (!selected)
+	{
+		fprintf(stderr, "exotic: no test matched the given name(s)\n");
+		status = 2;
+	}
+
 	if (handle->config_show_summary == cfg_on)
 		exotic_summary(handle);
 
-	return (handle->fail) ? handle->fail : 0;
-}
+	if (exotic_config.junit_file && exotic_write_junit(handle, exotic_config.junit_file) != 0)
+		status = 2;
 
+	exotic_free_tests(handle);
+	free((void*) exotic_config.filters);
+	exotic_config.filters = NULL;
+
+	fflush(stdout);
+
+	if (status) return status;
+	return handle->fail ? 1 : 0;
+}

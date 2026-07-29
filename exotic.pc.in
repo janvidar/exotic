@@ -1,0 +1,13 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+bindir=${exec_prefix}/bin
+
+Name: exotic
+Description: Extatic.org Test Infrastructure - minimal C/C++ unit testing
+Version: @VERSION@
+URL: https://www.extatic.org/exotic/
+Libs: -L${libdir} -lexotic
+Libs.private: -lexotic_main
+Cflags: -I${includedir}
