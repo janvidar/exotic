@@ -183,6 +183,63 @@ check "run standalone binary" 0 "$BUILD/standalone"
 check "standalone --version works" 0 "$BUILD/standalone" --version
 check_contains "  ... and says standalone" "$BUILD/last.out" "standalone"
 
+# --standalone's contract is that the result links against no library.  An
+# absolute input path means no -I is needed either, so this build sees neither
+# the exotic header nor libexotic: if anything ever creeps back into the
+# generated source that needs them, it fails here.
+check "generate standalone from an absolute path" 0 \
+	"$EXOTIC" --standalone -o "$BUILD/sa_clean.c" "$ROOT/tests/commas.tcc"
+check "build it with no include path and no library at all" 0 \
+	$CC $WARN -o "$BUILD/sa_clean" "$BUILD/sa_clean.c"
+check "run it" 0 "$BUILD/sa_clean"
+
+check "the same source builds as C++" 0 \
+	$CXX $WARN -x c++ "$BUILD/sa_clean.c" $ENDX -o "$BUILD/sa_cpp"
+check "run standalone C++ binary" 0 "$BUILD/sa_cpp"
+
+# Whole-program: every .tcc has to go through one invocation, since each output
+# defines main() and the runtime and so two of them cannot be linked together.
+check "several files through one invocation" 0 \
+	"$EXOTIC" --standalone -o "$BUILD/sa_multi.c" \
+	"$ROOT/tests/one_test.tcc" "$ROOT/tests/commas.tcc"
+check "  ... build" 0 $CC $WARN -o "$BUILD/sa_multi" "$BUILD/sa_multi.c"
+check "  ... and run every test from every file" 0 "$BUILD/sa_multi"
+check_contains "  ... all four of them" "$BUILD/last.out" "Total tests run:  *4"
+
+# --------------------------------------------------------------------------
+echo "vendored sources (no library, no generator)"
+# --------------------------------------------------------------------------
+
+# The combination --standalone cannot give: no library to link *and* one
+# translation unit per test file.  Needs no generator, so it is what a project
+# vendoring exotic should reach for.
+check "build against the runtime sources directly" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/one_test.tcc tests/commas.tcc \
+	$ENDX src/autotest.c src/exotic_main.c -o "$BUILD/vendored"
+check "run it" 0 "$BUILD/vendored"
+check_contains "  ... with every test" "$BUILD/last.out" "Total tests run:  *4"
+
+# Same-named statics in two files, which one translation unit cannot take.
+check "  ... and per-file fixtures work there too" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/fixture.tcc tests/fixture_other.tcc \
+	$ENDX src/autotest.c src/exotic_main.c -o "$BUILD/vendored_fx"
+check "run it" 0 "$BUILD/vendored_fx"
+
+# --------------------------------------------------------------------------
+echo "compiler diagnostics"
+# --------------------------------------------------------------------------
+
+# Matters under --standalone, where the runtime is compiled with the consumer's
+# flags rather than shipped prebuilt.
+check "the runtime builds under -Wformat-nonliteral -Werror" 0 \
+	$CC $WARN -Wformat-nonliteral -Werror -Isrc -c src/autotest.c \
+	-o "$BUILD/fmtcheck.o"
+
+# The format attribute has to actually check call sites, or it is decoration.
+check "a mismatched format argument fails to compile" 1 \
+	$CC $WARN -Werror $INC -c tests/badformat.c -o "$BUILD/badformat.o"
+check_contains "  ... naming the format problem" "$BUILD/last.err" "format"
+
 # --------------------------------------------------------------------------
 echo "self-registration (no code generation)"
 # --------------------------------------------------------------------------
