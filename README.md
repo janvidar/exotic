@@ -80,6 +80,69 @@ exotic_add_tests(mytests SOURCES test_magic.tcc LIBRARIES magic DISCOVER)
 | `NO_CTEST` | Build the binary but register nothing |
 | `PREFIX` | Prepended to registered test names |
 | `WORKING_DIRECTORY`, `ARGS` | Applied to the registered tests |
+| `TIMEOUT` | CTest `TIMEOUT`, in seconds |
+| `RUN_SERIAL` | Never run alongside another test |
+| `RESOURCE_LOCK` | Serialise only against tests naming the same resource |
+| `LABELS` | For `ctest -L` |
+| `ENVIRONMENT` | `VAR=value` entries for the test process |
+
+The last five are set on every test the call registers — one entry, or one per
+`EXO_TEST` under `DISCOVER`.
+
+### Running tests in parallel
+
+`ctest -j` runs registered tests concurrently, so two that bind the same port or
+write the same file will collide. `RESOURCE_LOCK` is usually the right tool —
+it serialises only the tests naming that resource, where `RUN_SERIAL` stops the
+test running beside anything at all:
+
+```cmake
+exotic_add_tests(socket_tests
+	SOURCES   test_http.tcc
+	DISCOVER
+	LABELS        network
+	RESOURCE_LOCK loopback_port
+	TIMEOUT       30)
+```
+
+This is worth setting up before adopting `EXO_SKIP` for "could not bind a
+port", not after: otherwise a collision between two parallel tests disguises
+itself as an environmental skip and CI stays green.
+
+### DISCOVER or one entry per binary?
+
+They are not alternatives so much as two different jobs, and a suite generally
+wants both.
+
+| | `DISCOVER` | One entry per binary |
+| --- | --- | --- |
+| A crash | fails that test only; CTest reports `(SEGFAULT)` | takes the binary down, unless `--fork` |
+| `ctest -R`, `--rerun-failed` | per test | per binary |
+| `EXO_SETUP` cost | paid once **per test** | paid once per file |
+| A test needing another's leftovers | fails, since it runs alone | passes in source order; `--sort=random` finds it |
+| A test *broken by* another's leftovers | passes, since it runs alone — invisible | `--sort=random` finds it |
+
+So `DISCOVER` gives isolation and triage, and pays for it by rebuilding each
+file's fixture for every test in it. A file whose `EXO_SETUP` is expensive is
+the case where registering the binary as a single entry earns its keep — and
+that choice is per call, so a suite can do both.
+
+Note that `--fork` is redundant under `DISCOVER`: CTest has already given each
+test its own process, so forking inside it buys no isolation. Use `--fork` for
+the bulk runs.
+
+A suite that wants both jobs covered registers twice:
+
+```cmake
+exotic_add_tests(mytests SOURCES test_*.tcc DISCOVER)
+
+# The same tests in one process, in a different order every run, to catch a
+# test that only passes because another ran first.
+exotic_add_tests(mytests_coupling
+	SOURCES test_*.tcc
+	PREFIX  coupling.
+	ARGS    --sort=random)
+```
 
 ## The two ways to build a test binary
 
@@ -249,9 +312,43 @@ Usage: mytests [OPTIONS] [TEST]...
   --filter=GLOB       Run only tests matching GLOB (repeatable)
   --tap               Write TAP version 13 to stdout
   --junit=FILE        Write a JUnit XML report to FILE
-  --sort=ORDER        Test order: 'source' (default) or 'name'
+  --sort=ORDER        Test order: 'source' (default), 'name',
+                      'random' or 'random:SEED' to replay one
   --fork              Run each test in its own process
 ```
+
+### Finding dependencies between tests
+
+`--sort=random` runs the tests in a different order every time and reports the
+seed it used, so a failure can be replayed exactly:
+
+```sh
+$ ./mytests --sort=random
+exotic: --sort=random:1785865381
+...
+$ ./mytests --sort=random:1785865381     # the same order again
+```
+
+This finds tests coupled through process-wide state — a global, a cached handle,
+an open socket left behind. The seed is a TAP comment (`# sort=random:N`) under
+`--tap`, and `--list-tests` is never shuffled, since CTest discovery reads it
+and needs it stable.
+
+Running each test in its own process — `--fork`, or `DISCOVER` — is **not** a
+substitute, and which way the coupling points decides what you see:
+
+* A test that **needs** what another left behind fails when it runs alone.
+  Per-process running catches this one, loudly.
+* A test that is **broken by** what another left behind passes when it runs
+  alone. Per-process running reports it green, and so does a source-ordered run
+  whenever the source order happens to be the benign one. Nothing but running
+  them together, in a different order, will show it.
+
+CTest's own `--schedule-random` does not help either: it shuffles entries that
+are already isolated processes. Coupling is only observable when tests share a
+process, which is why this lives in the runtime rather than the build system.
+
+`ctest --repeat until-fail:20` pairs well with it for something intermittent.
 
 Bare arguments select tests by name and accept `*` and `?`:
 
@@ -303,14 +400,17 @@ Existing `.tcc` files need no changes, and nothing here is required — a suite
 that adopts none of it keeps working. `struct exotic_handle` is unchanged: the
 skip count and everything else added in 0.6 lives in private library state.
 
-New: `EXO_SETUP`/`EXO_TEARDOWN`, `EXO_SKIP`, and the assertions listed above.
-Behaviour that did change:
+New: `EXO_SETUP`/`EXO_TEARDOWN`, `EXO_SKIP`, the assertions listed above,
+`--sort=random`, and the `TIMEOUT`/`RUN_SERIAL`/`RESOURCE_LOCK`/`LABELS`/
+`ENVIRONMENT` arguments to `exotic_add_tests()`. Behaviour that did change:
 
 * `--fork` no longer loses what a test printed. A forked child used to `_exit()`
   without flushing stdio, discarding its own output.
 * Reported test durations no longer include a file's setup and teardown.
 * The generator rejects `EXO_SETUP`/`EXO_TEARDOWN` instead of accepting them and
   never running the fixture.
+* `--sort=name` now works in `MODE GENERATE`, where it was silently doing
+  nothing: the sort ran before the generated `main()` added its tests.
 * A binary exits 77 when everything that ran was skipped — reachable only if a
   test calls `EXO_SKIP`.
 

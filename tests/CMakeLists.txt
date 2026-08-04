@@ -56,6 +56,10 @@ exotic_add_tests(exotic_coupled_tests
 	SOURCES coupled.tcc
 	NO_CTEST)
 
+exotic_add_tests(exotic_coupled_poison_tests
+	SOURCES coupled_poison.tcc
+	NO_CTEST)
+
 # The CTest properties, on both registration paths.  The test itself asserts on
 # ENVIRONMENT, so a property that never arrives fails the run rather than
 # silently doing nothing.

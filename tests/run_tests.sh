@@ -536,6 +536,17 @@ check "  ... and a reordering seed exposes it" 1 \
 check "  ... while another seed keeps the passing order" 0 \
 	"$BUILD/coupled" --sort=random:1
 
+# The complementary polarity, and the only one that per-process running cannot
+# see: the victim passes alone, so DISCOVER and --fork both report it green.
+$CC $WARN $INC $FORCE $ASC tests/coupled_poison.tcc $ENDX $LIBS \
+	-o "$BUILD/poison" 2>/dev/null
+check "a test broken by another passes in source order" 0 "$BUILD/poison"
+check "  ... and passes alone, which is why isolation hides it" 0 \
+	"$BUILD/poison" poison_victim_passes_on_its_own
+check "  ... and --fork hides it for the same reason" 0 "$BUILD/poison" --fork
+check "  ... but a randomised order finds it" 1 \
+	"$BUILD/poison" --sort=random:2
+
 # Random order interleaves files, so this is the same rule --sort=name exercises.
 "$BUILD/fixture" -p --sort=random:3 > "$BUILD/fx.rand" 2>&1
 check_count "random order still sets up each file once" \
