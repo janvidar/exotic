@@ -56,6 +56,32 @@ exotic_add_tests(exotic_coupled_tests
 	SOURCES coupled.tcc
 	NO_CTEST)
 
+# The CTest properties, on both registration paths.  The test itself asserts on
+# ENVIRONMENT, so a property that never arrives fails the run rather than
+# silently doing nothing.
+exotic_add_tests(exotic_property_tests
+	SOURCES properties.tcc
+	DISCOVER
+	LABELS exotic_props exotic_slow
+	TIMEOUT 120
+	RESOURCE_LOCK exotic_fake_resource
+	ENVIRONMENT "EXO_ENV_PROBE=yes")
+
+exotic_add_tests(exotic_property_bulk_tests
+	SOURCES properties.tcc
+	PREFIX props.
+	RUN_SERIAL
+	LABELS exotic_props
+	TIMEOUT 120
+	ENVIRONMENT "EXO_ENV_PROBE=yes")
+
+# TIMEOUT, RUN_SERIAL and RESOURCE_LOCK cannot be seen from inside a test, and
+# the discovery script assembles them as text, so read the result back.
+add_test(NAME discovered_tests_carry_their_properties
+	COMMAND "${CMAKE_COMMAND}"
+		-D "EXOTIC_CTEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/exotic_property_tests_tests.cmake"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/check_discovered_properties.cmake")
+
 # Per-file setup and teardown.  These need MODE AUTO, which compiles each .tcc
 # as its own translation unit; the generator modes reject them.
 exotic_add_tests(exotic_fixture_tests

@@ -15,7 +15,20 @@
 #       [NO_CTEST]                         # build only, register nothing
 #       [PREFIX              <string>]     # prepended to registered test names
 #       [WORKING_DIRECTORY   <dir>]
-#       [ARGS                <arg>...])    # extra arguments for the test binary
+#       [ARGS                <arg>...]     # extra arguments for the test binary
+#       [TIMEOUT             <seconds>]    # CTest TIMEOUT property
+#       [RUN_SERIAL]                       # never run alongside another test
+#       [RESOURCE_LOCK       <name>...]    # mutual exclusion between tests
+#       [LABELS              <label>...]   # for ctest -L
+#       [ENVIRONMENT         <VAR=value>...])
+#
+# TIMEOUT, RUN_SERIAL, RESOURCE_LOCK, LABELS and ENVIRONMENT are set on every
+# test this call registers, whether that is one entry or one per EXO_TEST.
+#
+# RUN_SERIAL and RESOURCE_LOCK matter as soon as anyone runs `ctest -j`, which
+# runs registered tests concurrently: two tests that bind the same port or write
+# the same file will collide.  RESOURCE_LOCK is the lighter of the two, since it
+# only serialises tests sharing a named resource.
 #
 # MODE AUTO compiles the .tcc files directly and links against Exotic::main,
 # relying on the constructors emitted by EXO_TEST.  No Perl and no code
@@ -58,9 +71,10 @@ function(_exotic_force_include out_var)
 endfunction()
 
 function(exotic_add_tests target)
-	set(options DISCOVER NO_CTEST)
-	set(one_value MODE LANGUAGE PREFIX WORKING_DIRECTORY)
-	set(multi_value SOURCES LIBRARIES INCLUDE_DIRECTORIES COMPILE_OPTIONS ARGS)
+	set(options DISCOVER NO_CTEST RUN_SERIAL)
+	set(one_value MODE LANGUAGE PREFIX WORKING_DIRECTORY TIMEOUT)
+	set(multi_value SOURCES LIBRARIES INCLUDE_DIRECTORIES COMPILE_OPTIONS ARGS
+		RESOURCE_LOCK LABELS ENVIRONMENT)
 	cmake_parse_arguments(EXO "${options}" "${one_value}" "${multi_value}" ${ARGN})
 
 	if(EXO_UNPARSED_ARGUMENTS)
@@ -195,6 +209,11 @@ function(exotic_add_tests target)
 				-D "EXOTIC_TEST_PREFIX=${EXO_PREFIX}"
 				-D "EXOTIC_WORKING_DIRECTORY=${EXO_WORKING_DIRECTORY}"
 				-D "EXOTIC_EXTRA_ARGS=${EXO_ARGS}"
+				-D "EXOTIC_TEST_TIMEOUT=${EXO_TIMEOUT}"
+				-D "EXOTIC_TEST_RUN_SERIAL=${EXO_RUN_SERIAL}"
+				-D "EXOTIC_TEST_RESOURCE_LOCK=${EXO_RESOURCE_LOCK}"
+				-D "EXOTIC_TEST_LABELS=${EXO_LABELS}"
+				-D "EXOTIC_TEST_ENVIRONMENT=${EXO_ENVIRONMENT}"
 				-P "${EXOTIC_DISCOVER_SCRIPT}"
 			COMMENT "Discovering tests in ${target}"
 			VERBATIM)
@@ -210,5 +229,26 @@ function(exotic_add_tests target)
 		# EXO_SKIP, so this changes nothing for a suite that does not.
 		set_tests_properties(${EXO_PREFIX}${target}
 			PROPERTIES SKIP_RETURN_CODE 77)
+
+		if(EXO_TIMEOUT)
+			set_tests_properties(${EXO_PREFIX}${target}
+				PROPERTIES TIMEOUT ${EXO_TIMEOUT})
+		endif()
+		if(EXO_RUN_SERIAL)
+			set_tests_properties(${EXO_PREFIX}${target}
+				PROPERTIES RUN_SERIAL TRUE)
+		endif()
+		if(EXO_RESOURCE_LOCK)
+			set_tests_properties(${EXO_PREFIX}${target}
+				PROPERTIES RESOURCE_LOCK "${EXO_RESOURCE_LOCK}")
+		endif()
+		if(EXO_LABELS)
+			set_tests_properties(${EXO_PREFIX}${target}
+				PROPERTIES LABELS "${EXO_LABELS}")
+		endif()
+		if(EXO_ENVIRONMENT)
+			set_tests_properties(${EXO_PREFIX}${target}
+				PROPERTIES ENVIRONMENT "${EXO_ENVIRONMENT}")
+		endif()
 	endif()
 endfunction()

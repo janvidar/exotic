@@ -44,15 +44,31 @@ foreach(name IN LISTS test_names)
 
 	# 77 is what the binary exits with when the test it was asked to run
 	# skipped, so ctest reports it as "Skipped" instead of "Passed".
-	string(APPEND script
-		"set_tests_properties(\"${EXOTIC_TEST_PREFIX}${name}\""
-		" PROPERTIES SKIP_RETURN_CODE 77)\n")
+	set(properties "SKIP_RETURN_CODE 77")
 
 	if(EXOTIC_WORKING_DIRECTORY)
-		string(APPEND script
-			"set_tests_properties(\"${EXOTIC_TEST_PREFIX}${name}\""
-			" PROPERTIES WORKING_DIRECTORY \"${EXOTIC_WORKING_DIRECTORY}\")\n")
+		string(APPEND properties " WORKING_DIRECTORY \"${EXOTIC_WORKING_DIRECTORY}\"")
 	endif()
+	if(EXOTIC_TEST_TIMEOUT)
+		string(APPEND properties " TIMEOUT ${EXOTIC_TEST_TIMEOUT}")
+	endif()
+	if(EXOTIC_TEST_RUN_SERIAL)
+		string(APPEND properties " RUN_SERIAL TRUE")
+	endif()
+	# Quoted so that a list reaches set_tests_properties() as one property value.
+	if(EXOTIC_TEST_RESOURCE_LOCK)
+		string(APPEND properties " RESOURCE_LOCK \"${EXOTIC_TEST_RESOURCE_LOCK}\"")
+	endif()
+	if(EXOTIC_TEST_LABELS)
+		string(APPEND properties " LABELS \"${EXOTIC_TEST_LABELS}\"")
+	endif()
+	if(EXOTIC_TEST_ENVIRONMENT)
+		string(APPEND properties " ENVIRONMENT \"${EXOTIC_TEST_ENVIRONMENT}\"")
+	endif()
+
+	string(APPEND script
+		"set_tests_properties(\"${EXOTIC_TEST_PREFIX}${name}\""
+		" PROPERTIES ${properties})\n")
 
 	math(EXPR count "${count} + 1")
 endforeach()
