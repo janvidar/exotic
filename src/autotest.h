@@ -61,9 +61,21 @@ extern int  exotic_run(struct exotic_handle* handle);
  */
 extern void exotic_register(exo_test_t test, const char* name, const char* file, int line);
 
+/*
+ * Tells the compiler to check the arguments the way it checks printf's, which
+ * covers exotic's own assertion macros as well as anything a consumer writes.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#  define EXO_PRINTF_LIKE(fmt_arg, first_arg) \
+	__attribute__((format(printf, fmt_arg, first_arg)))
+#else
+#  define EXO_PRINTF_LIKE(fmt_arg, first_arg)
+#endif
+
 /* Record why the running test failed.  Used by the EXO_ASSERT macros. */
 extern void exotic_assert_failed(const char* file, int line, const char* expr);
-extern void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...);
+extern void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...)
+	EXO_PRINTF_LIKE(3, 4);
 
 /* Since 0.6.0 */
 

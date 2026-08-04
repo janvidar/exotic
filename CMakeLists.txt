@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(exotic
-	VERSION 0.5.0
+	VERSION 0.6.0
 	DESCRIPTION "Extatic.org Test Infrastructure - minimal C/C++ unit testing"
 	HOMEPAGE_URL "https://www.extatic.org/exotic/"
 	LANGUAGES C)

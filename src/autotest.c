@@ -210,7 +210,17 @@ void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...)
 	if (len > EXOTIC_MSG_MAX - 1) len = EXOTIC_MSG_MAX - 1;
 
 	va_start(args, fmt);
+	/* Forwarding a caller's format string is the point of this function, so the
+	 * warning is suppressed here rather than at every call site.  The format
+	 * attribute on the declaration is what actually checks those. */
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
 	vsnprintf(exotic_message + len, (size_t) (EXOTIC_MSG_MAX - len), fmt, args);
+#if defined(__GNUC__) || defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
 	va_end(args);
 
 	exotic_message_set = 1;
@@ -405,6 +415,11 @@ static void exotic_help(const char* program)
 #ifdef EXOTIC_HAVE_POSIX
 	printf("  --fork              Run each test in its own process\n");
 #endif
+	printf("\nExit status:\n");
+	printf("  0   every test passed, or passed or skipped\n");
+	printf("  1   at least one test failed\n");
+	printf("  2   usage error, or the binary contains no tests\n");
+	printf("  %d  everything that ran was skipped\n", EXOTIC_EXIT_SKIP);
 	printf("\nExamples:\n");
 	printf("  %s -s -f\n", program);
 	printf("  %s --tap 'test_parser_*'\n\n", program);

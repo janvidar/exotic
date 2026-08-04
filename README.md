@@ -61,7 +61,7 @@ Vendoring works the same way — no install step needed:
 include(FetchContent)
 FetchContent_Declare(exotic
 	GIT_REPOSITORY https://github.com/janvidar/exotic.git
-	GIT_TAG        v0.5.0)
+	GIT_TAG        v0.6.0)
 FetchContent_MakeAvailable(exotic)
 
 exotic_add_tests(mytests SOURCES test_magic.tcc LIBRARIES magic DISCOVER)
@@ -111,13 +111,26 @@ cc -o autotest autotest.c -lexotic
 ```
 
 `exotic --standalone` inlines the entire runtime into the generated file, so the
-result compiles with no library at all — useful when shipping a self-contained
-reproducer.
+result links against no library at all.
 
-The generator `#include`s every `.tcc` into a single translation unit. That
-means `static` helpers with the same name in two files collide; the
-self-registering path compiles each file separately and does not have this
-problem.
+Both generator modes `#include` every `.tcc` into a single translation unit and
+emit one `main()`, so they are whole-program: **pass every `.tcc` to one
+invocation**. Two separately generated files cannot be linked together — they
+would each define `main()` and the whole runtime. `exotic_add_tests()` does this
+correctly; a hand-rolled per-file invocation does not.
+
+One translation unit also means `static` helpers with the same name in two files
+collide, and per-file `EXO_SETUP` is rejected outright. The self-registering
+path compiles each file separately and has neither problem, which is why it is
+the default and the better choice for a suite of any size.
+
+If what you want is "no library to link" *and* separate compilation units, you
+do not need the generator at all — compile `autotest.c` and `exotic_main.c`
+alongside your tests:
+
+```sh
+cc -o mytests -x c test_*.tcc -x none autotest.c exotic_main.c
+```
 
 ## Writing tests
 
@@ -144,8 +157,83 @@ EXO_TEST(test_parser, {
     test_parser.tcc:3: assertion failed: count() == 3 (2 != 3)
 ```
 
+| Assertion | Notes |
+| --- | --- |
+| `EXO_ASSERT(expr)` | |
+| `EXO_ASSERT_EQ_INT(a, b)`, `EXO_ASSERT_NE_INT` | compares through `long` |
+| `EXO_ASSERT_EQ_UINT(a, b)`, `EXO_ASSERT_NE_UINT` | `unsigned long long`; use these for 64-bit values |
+| `EXO_ASSERT_EQ_PTR(a, b)`, `EXO_ASSERT_NE_PTR` | pointer identity; two nulls are equal |
+| `EXO_ASSERT_NULL(a)`, `EXO_ASSERT_NOT_NULL(a)` | |
+| `EXO_ASSERT_STR_EQ(a, b)`, `EXO_ASSERT_STR_NE` | `STR_EQ` fails if either side is null |
+| `EXO_ASSERT_MEM_EQ(a, b, n)` | reports the first differing offset |
+| `EXO_FAIL(msg)` | fail with a message |
+
+`EXO_ASSERT_EQ_INT` compares through `long`, which is 32 bits on Windows, so it
+truncates 64-bit values there. It is kept that way rather than quietly changing
+results; reach for `EXO_ASSERT_EQ_UINT` when the values may not fit.
+
 Test names must be unique across all files in a binary, and must be valid C
-identifiers. The generator reports duplicates by file and line.
+identifiers. In the default self-registering mode a duplicate is a link error
+naming `exotic_test_<name>`; the generator reports it by file and line.
+
+### Setup and teardown
+
+`EXO_SETUP` and `EXO_TEARDOWN` run once around the tests of the file they are
+written in — for a fixture that is expensive, process-wide, or whose destruction
+has to be ordered against something else:
+
+```c
+static Core* core;
+
+EXO_SETUP({    /* before the first test in this file that will run */
+	core = core_create(config);
+	return core != NULL;
+});
+
+EXO_TEARDOWN({ /* after the last one */
+	core_destroy(core);
+	return 1;
+});
+```
+
+* At most one of each per file. A second is a compile error.
+* Setup runs immediately before the first test from its file that is actually
+  going to run, so a file whose tests are all filtered out costs nothing, and
+  `--list-tests` builds no fixture at all.
+* A setup returning zero fails every test in its file instead of running them
+  against a fixture that does not exist. The teardown still runs, so a partly
+  built fixture is released. A setup that calls `EXO_SKIP` skips them instead.
+* Each hook runs exactly once whatever `--sort` does. Under `--sort=name` files
+  interleave, so two fixtures can be alive at once.
+* Under `--fork` the hooks run inside each child, around the one test it was
+  forked for — so the fixture is built per test.
+* Hooks need one translation unit per file, so they require `MODE AUTO`. The
+  generator rejects them rather than silently never building the fixture.
+
+### Skipping
+
+A test that cannot run on this machine is neither a pass nor a failure. Saying
+so keeps an environmental limitation from being reported as a library defect:
+
+```c
+EXO_TEST(multicast_joins_a_group, {
+	if (!have_multicast_route()) EXO_SKIP("no multicast route on this host");
+	...
+});
+```
+
+```
+* SKIP test 'multicast_joins_a_group'  (no multicast route on this host)
+```
+
+A skip is recorded out of band, the same way an assertion failure is, because
+every non-zero return already passes and zero already fails. A test that returns
+zero **without** calling `EXO_SKIP` therefore still fails exactly as before.
+
+Skips appear as `ok N - name # SKIP reason` in TAP and as `<skipped>` in JUnit.
+They never on their own make the exit status non-zero, and `exotic_add_tests()`
+sets CTest's `SKIP_RETURN_CODE`, so `ctest` shows them as `Skipped` rather than
+burying them in output nobody reads.
 
 ## Running tests
 
@@ -171,8 +259,15 @@ Bare arguments select tests by name and accept `*` and `?`:
 ./mytests 'test_parser_*'
 ```
 
-Exit status is 0 when everything passed, 1 when a test failed, and 2 for a usage
-error or when the binary contains no tests at all.
+| Exit status | Meaning |
+| --- | --- |
+| 0 | everything passed, or passed or skipped |
+| 1 | at least one test failed |
+| 2 | usage error, or the binary contains no tests |
+| 77 | everything that ran was skipped |
+
+77 is the autotools convention and what `exotic_add_tests()` sets CTest's
+`SKIP_RETURN_CODE` to. It is unreachable unless a test calls `EXO_SKIP`.
 
 ### CI
 
@@ -197,6 +292,27 @@ themselves can be anything the compiler accepts.
 Self-registration uses `__attribute__((constructor))` on GCC/Clang, a static
 object constructor in C++, and `.CRT$XCU` on MSVC. On a compiler with none of
 those, use `MODE GENERATE`.
+
+`EXO_SETUP` and `EXO_TEARDOWN` are registered the same way, so they need one of
+those mechanisms and cannot fall back to the generator. `EXO_ASSERT_EQ_UINT` and
+`EXO_ASSERT_NE_UINT` use `long long`, so C99 or C++11.
+
+### Upgrading from 0.5
+
+Existing `.tcc` files need no changes, and nothing here is required — a suite
+that adopts none of it keeps working. `struct exotic_handle` is unchanged: the
+skip count and everything else added in 0.6 lives in private library state.
+
+New: `EXO_SETUP`/`EXO_TEARDOWN`, `EXO_SKIP`, and the assertions listed above.
+Behaviour that did change:
+
+* `--fork` no longer loses what a test printed. A forked child used to `_exit()`
+  without flushing stdio, discarding its own output.
+* Reported test durations no longer include a file's setup and teardown.
+* The generator rejects `EXO_SETUP`/`EXO_TEARDOWN` instead of accepting them and
+  never running the fixture.
+* A binary exits 77 when everything that ran was skipped — reachable only if a
+  test calls `EXO_SKIP`.
 
 ### Upgrading from 0.4
 
