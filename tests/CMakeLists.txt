@@ -35,6 +35,21 @@ exotic_add_tests(exotic_cpp_tests
 	LANGUAGE CXX
 	DISCOVER)
 
+exotic_add_tests(exotic_assert_tests
+	SOURCES asserts.tcc
+	DISCOVER)
+
+# The same assertions as C++, where long long and %llu come from C++11.
+exotic_add_tests(exotic_assert_cpp_tests
+	SOURCES asserts.tcc
+	LANGUAGE CXX
+	PREFIX cpp.
+	DISCOVER)
+
+exotic_add_tests(exotic_assert_fail_tests
+	SOURCES asserts_fail.tcc
+	NO_CTEST)
+
 # Per-file setup and teardown.  These need MODE AUTO, which compiles each .tcc
 # as its own translation unit; the generator modes reject them.
 exotic_add_tests(exotic_fixture_tests

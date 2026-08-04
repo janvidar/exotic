@@ -309,6 +309,40 @@ check_contains "EXO_ASSERT_EQ_INT reports both values" "$BUILD/last.out" "(4 != 
 check_contains "passing tests among failures still pass" "$BUILD/last.out" "PASS test 'passing_among_failures'"
 
 # --------------------------------------------------------------------------
+echo "assertions"
+# --------------------------------------------------------------------------
+
+check "build the assertion fixture" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/asserts.tcc $ENDX $LIBS -o "$BUILD/asserts"
+check "every new assertion passes when it should" 0 "$BUILD/asserts"
+
+check "the assertions build as C++ too" 0 \
+	$CXX $WARN -pedantic $INC $FORCE $ASCXX tests/asserts.tcc $ENDX $LIBS \
+	-o "$BUILD/asserts_cpp"
+check "  ... and pass there" 0 "$BUILD/asserts_cpp"
+
+$CC $WARN $INC $FORCE $ASC tests/asserts_fail.tcc $ENDX $LIBS \
+	-o "$BUILD/asserts_fail" 2>/dev/null
+"$BUILD/asserts_fail" -f > "$BUILD/asserts.out" 2>&1
+
+# The values differ only above bit 32, so a comparison through a 32-bit long
+# would call them equal.  This is what EXO_ASSERT_EQ_INT gets wrong on LLP64.
+check_contains "EXO_ASSERT_EQ_UINT compares past 32 bits" \
+	"$BUILD/asserts.out" "(4294967297 != 8589934593)"
+check_contains "EXO_ASSERT_NE_UINT names the shared value" \
+	"$BUILD/asserts.out" "7 != 7 (both 7)"
+check_contains "EXO_ASSERT_NOT_NULL reports the null" \
+	"$BUILD/asserts.out" "absent is not NULL (was NULL)"
+check_contains "EXO_ASSERT_NULL reports the pointer" \
+	"$BUILD/asserts.out" "&present is NULL (was 0x"
+check_contains "EXO_ASSERT_MEM_EQ reports the first differing offset" \
+	"$BUILD/asserts.out" "differ at offset 2: 0x03 != 0x09"
+check_contains "  ... and which buffer was null" \
+	"$BUILD/asserts.out" "right buffer is NULL"
+check_contains "EXO_ASSERT_STR_NE reports the shared string" \
+	"$BUILD/asserts.out" 'both "same"'
+
+# --------------------------------------------------------------------------
 echo "selection and reporting formats"
 # --------------------------------------------------------------------------
 

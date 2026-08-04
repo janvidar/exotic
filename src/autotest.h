@@ -311,6 +311,117 @@ struct exotic_hook_registrar
 		} \
 	} while (0)
 
+/*
+ * EXO_ASSERT_EQ_INT compares through long, which is 32-bit on LLP64 (Windows),
+ * so it truncates a 64-bit value there.  It is left alone because widening it
+ * would quietly change results on the one platform where it is currently wrong;
+ * reach for EXO_ASSERT_EQ_UINT when the values may not fit in a long.
+ *
+ * These need long long, so C99 or C++11.
+ */
+#define EXO_ASSERT_EQ_UINT(a, b) \
+	do { \
+		unsigned long long exo_lhs_ = (unsigned long long) (a); \
+		unsigned long long exo_rhs_ = (unsigned long long) (b); \
+		if (exo_lhs_ != exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s == %s (%llu != %llu)", #a, #b, exo_lhs_, exo_rhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+#define EXO_ASSERT_NE_INT(a, b) \
+	do { \
+		long exo_lhs_ = (long) (a); \
+		long exo_rhs_ = (long) (b); \
+		if (exo_lhs_ == exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s != %s (both %ld)", #a, #b, exo_lhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+#define EXO_ASSERT_NE_UINT(a, b) \
+	do { \
+		unsigned long long exo_lhs_ = (unsigned long long) (a); \
+		unsigned long long exo_rhs_ = (unsigned long long) (b); \
+		if (exo_lhs_ == exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s != %s (both %llu)", #a, #b, exo_lhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+/*
+ * Pointer identity.  Two null pointers are equal, which is what makes this the
+ * assertion to reach for when a getter documents null as "absent" -- something
+ * EXO_ASSERT_STR_EQ cannot express, since a null on either side always fails it.
+ */
+#define EXO_ASSERT_EQ_PTR(a, b) \
+	do { \
+		const void* exo_lhs_ = (const void*) (a); \
+		const void* exo_rhs_ = (const void*) (b); \
+		if (exo_lhs_ != exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s == %s (%p != %p)", #a, #b, exo_lhs_, exo_rhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+#define EXO_ASSERT_NE_PTR(a, b) \
+	do { \
+		const void* exo_lhs_ = (const void*) (a); \
+		const void* exo_rhs_ = (const void*) (b); \
+		if (exo_lhs_ == exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s != %s (both %p)", #a, #b, exo_lhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+#define EXO_ASSERT_NULL(a) \
+	do { \
+		const void* exo_lhs_ = (const void*) (a); \
+		if (exo_lhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s is NULL (was %p)", #a, exo_lhs_); \
+			return 0; \
+		} \
+	} while (0)
+
+#define EXO_ASSERT_NOT_NULL(a) \
+	do { \
+		if (!((const void*) (a))) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s is not NULL (was NULL)", #a); \
+			return 0; \
+		} \
+	} while (0)
+
+/* Buffers, reporting the first offset at which they differ. */
+#define EXO_ASSERT_MEM_EQ(a, b, n) \
+	do { \
+		const unsigned char* exo_lhs_ = (const unsigned char*) (a); \
+		const unsigned char* exo_rhs_ = (const unsigned char*) (b); \
+		size_t exo_len_ = (size_t) (n); \
+		size_t exo_at_; \
+		if (!exo_lhs_ || !exo_rhs_) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s == %s (%s buffer is NULL)", #a, #b, \
+				exo_lhs_ ? "right" : "left"); \
+			return 0; \
+		} \
+		for (exo_at_ = 0; exo_at_ < exo_len_; exo_at_++) { \
+			if (exo_lhs_[exo_at_] != exo_rhs_[exo_at_]) { \
+				exotic_assert_failed_fmt(__FILE__, __LINE__, \
+					"%s == %s (differ at offset %lu: 0x%02x != 0x%02x)", \
+					#a, #b, (unsigned long) exo_at_, \
+					exo_lhs_[exo_at_], exo_rhs_[exo_at_]); \
+				return 0; \
+			} \
+		} \
+	} while (0)
+
 #define EXO_ASSERT_STR_EQ(a, b) \
 	do { \
 		const char* exo_lhs_ = (a); \
@@ -320,6 +431,24 @@ struct exotic_hook_registrar
 				"%s == %s (\"%s\" != \"%s\")", #a, #b, \
 				exo_lhs_ ? exo_lhs_ : "(null)", \
 				exo_rhs_ ? exo_rhs_ : "(null)"); \
+			return 0; \
+		} \
+	} while (0)
+
+/*
+ * Note the asymmetry with EXO_ASSERT_STR_EQ, which fails on a null either side
+ * and is left that way for compatibility: here two nulls count as equal, so
+ * this assertion fails for them.  EXO_ASSERT_EQ_PTR covers null against null.
+ */
+#define EXO_ASSERT_STR_NE(a, b) \
+	do { \
+		const char* exo_lhs_ = (a); \
+		const char* exo_rhs_ = (b); \
+		if (exo_lhs_ == exo_rhs_ \
+			|| (exo_lhs_ && exo_rhs_ && strcmp(exo_lhs_, exo_rhs_) == 0)) { \
+			exotic_assert_failed_fmt(__FILE__, __LINE__, \
+				"%s != %s (both \"%s\")", #a, #b, \
+				exo_lhs_ ? exo_lhs_ : "(null)"); \
 			return 0; \
 		} \
 	} while (0)
