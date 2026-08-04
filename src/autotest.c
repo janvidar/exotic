@@ -90,6 +90,9 @@ static struct
 	int tap;
 	int fork_tests;
 	int sort_by_name;
+	int sort_random;
+	int seed_given;
+	unsigned int seed;
 	const char* junit_file;
 	const char** filters;
 	int filter_count;
@@ -377,6 +380,102 @@ static struct exo_test_data* exotic_sort(struct exo_test_data* list)
 }
 
 
+/*
+ * xorshift32.  Deliberately not rand(): the whole point of reporting the seed
+ * is that someone else can reproduce the order, and rand() differs between C
+ * libraries, so the same seed would give a different order on another machine.
+ */
+static unsigned int exotic_random_state;
+
+static unsigned int exotic_random_next(void)
+{
+	unsigned int x = exotic_random_state;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	exotic_random_state = x;
+	return x;
+}
+
+
+/*
+ * Fisher-Yates over the test list.  Running in a randomised order is how a
+ * dependency between two tests gets found: one test leaving process-wide state
+ * behind shows up as a failure that only happens for some orders.  Note that
+ * this is worth nothing under --fork or one-test-per-process CTest discovery,
+ * where each test gets a fresh process and cannot observe the leak at all.
+ */
+static void exotic_shuffle(struct exotic_handle* handle)
+{
+	struct exo_test_data** array;
+	struct exo_test_data* test;
+	size_t count = 0;
+	size_t n;
+
+	for (test = handle->first; test; test = test->next) count++;
+	if (count < 2) return;
+
+	array = (struct exo_test_data**) malloc(count * sizeof(struct exo_test_data*));
+	if (!array) return; /* the order is a nicety; not worth failing the run over */
+
+	count = 0;
+	for (test = handle->first; test; test = test->next) array[count++] = test;
+
+	for (n = count - 1; n > 0; n--)
+	{
+		size_t pick = (size_t) (exotic_random_next() % (unsigned int) (n + 1));
+		struct exo_test_data* swap = array[n];
+
+		array[n] = array[pick];
+		array[pick] = swap;
+	}
+
+	for (n = 0; n + 1 < count; n++) array[n]->next = array[n + 1];
+	array[count - 1]->next = NULL;
+
+	handle->first = array[0];
+	handle->current = array[count - 1];
+
+	free(array);
+}
+
+
+/*
+ * Applied here rather than in exotic_initialize(), because a generated main()
+ * adds its tests after that has run -- which is why --sort=name used to do
+ * nothing at all in MODE GENERATE.
+ */
+static void exotic_order(struct exotic_handle* handle, int allow_random)
+{
+	if (exotic_config.sort_random && allow_random)
+	{
+		if (!exotic_config.seed_given)
+			exotic_config.seed = (unsigned int) time(NULL);
+
+		/* xorshift32 never leaves a zero state, and cannot start in one. */
+		exotic_random_state = exotic_config.seed ? exotic_config.seed : 1u;
+
+		exotic_shuffle(handle);
+
+		/* Reported so the order can be replayed: TAP owns stdout, so say it as
+		 * a TAP comment there. */
+		printf("%ssort=random:%u\n", exotic_config.tap ? "# " : "exotic: --",
+			exotic_config.seed);
+		return;
+	}
+
+	if (exotic_config.sort_by_name)
+	{
+		handle->first = exotic_sort(handle->first);
+
+		handle->current = handle->first;
+		while (handle->current && handle->current->next)
+			handle->current = handle->current->next;
+	}
+}
+
+
 static void exotic_summary(struct exotic_handle* handle)
 {
 	int total     = (int) (handle->pass + handle->fail + exotic_skip_count);
@@ -411,7 +510,8 @@ static void exotic_help(const char* program)
 	printf("  --filter=GLOB       Run only tests matching GLOB (repeatable)\n");
 	printf("  --tap               Write TAP version 13 to stdout\n");
 	printf("  --junit=FILE        Write a JUnit XML report to FILE\n");
-	printf("  --sort=ORDER        Test order: 'source' (default) or 'name'\n");
+	printf("  --sort=ORDER        Test order: 'source' (default), 'name',\n");
+	printf("                      'random' or 'random:SEED' to replay one\n");
 #ifdef EXOTIC_HAVE_POSIX
 	printf("  --fork              Run each test in its own process\n");
 #endif
@@ -532,6 +632,25 @@ int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 			if (!strcmp(value, "name"))
 			{
 				exotic_config.sort_by_name = 1;
+			}
+			else if (!strcmp(value, "random"))
+			{
+				exotic_config.sort_random = 1;
+			}
+			else if (!strncmp(value, "random:", 7))
+			{
+				char* end = NULL;
+				unsigned long given = strtoul(value + 7, &end, 10);
+
+				if (!end || *end != '\0' || end == value + 7)
+				{
+					fprintf(stderr, "exotic: not a seed: %s\n", value + 7);
+					return -1;
+				}
+
+				exotic_config.sort_random = 1;
+				exotic_config.seed_given = 1;
+				exotic_config.seed = (unsigned int) given;
 			}
 			else if (strcmp(value, "source") != 0)
 			{
@@ -1076,12 +1195,18 @@ int exotic_run(struct exotic_handle* handle)
 
 	if (exotic_config.list_only)
 	{
+		/* Deterministic orders apply to the listing too, so --sort=name means
+		 * the same thing here as it does for a run.  Random deliberately does
+		 * not: CTest discovery reads this and needs it stable across builds. */
+		exotic_order(handle, 0);
+
 		for (test = handle->first; test; test = test->next)
 		{
 			if (exotic_selected(test->name)) printf("%s\n", test->name);
 		}
-		/* Deliberately without running any hook: listing must not build a
-		 * fixture. */
+		/* Deliberately without running any hook, since listing must not build a
+		 * fixture, and without reordering, since CTest discovery reads this and
+		 * needs it stable across builds. */
 		exotic_free_tests(handle);
 		exotic_free_hooks();
 		return 0;
@@ -1100,6 +1225,7 @@ int exotic_run(struct exotic_handle* handle)
 
 	exotic_install_handlers();
 
+	exotic_order(handle, 1);
 	exotic_mark_file_boundaries(handle);
 
 	for (test = handle->first; test; test = test->next)

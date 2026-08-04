@@ -489,6 +489,71 @@ check_contains "--fork keeps the skip reason" \
 check "--fork skips a file whose setup skipped" 77 "$BUILD/skipping_setup" --fork
 
 # --------------------------------------------------------------------------
+echo "test ordering"
+# --------------------------------------------------------------------------
+
+"$BUILD/auto_multi" --sort=random -p > "$BUILD/rand.out" 2>&1
+check_contains "--sort=random reports the seed it chose" \
+	"$BUILD/rand.out" "^exotic: --sort=random:[0-9]"
+
+"$BUILD/auto_multi" --sort=random:42 -p > "$BUILD/seed42.a" 2>&1
+"$BUILD/auto_multi" --sort=random:42 -p > "$BUILD/seed42.b" 2>&1
+if cmp -s "$BUILD/seed42.a" "$BUILD/seed42.b"; then
+	ok "the same seed reproduces the same order"
+else
+	notok "the same seed reproduces the same order"
+fi
+
+"$BUILD/auto_multi" --sort=random:7 -p > "$BUILD/seed7" 2>&1
+if cmp -s "$BUILD/seed42.a" "$BUILD/seed7"; then
+	notok "different seeds give different orders"
+else
+	ok "different seeds give different orders"
+fi
+
+# CTest discovery reads --list-tests at build time and must not see it move.
+"$BUILD/auto_multi" --sort=random --list-tests > "$BUILD/rand.list1" 2>&1
+"$BUILD/auto_multi" --sort=random --list-tests > "$BUILD/rand.list2" 2>&1
+if cmp -s "$BUILD/rand.list1" "$BUILD/rand.list2"; then
+	ok "--list-tests is not shuffled"
+else
+	notok "--list-tests is not shuffled"
+fi
+
+check "a malformed seed is an error" 2 "$BUILD/auto_multi" --sort=random:abc
+check_contains "  ... saying so" "$BUILD/last.err" "not a seed"
+
+"$BUILD/auto_multi" --sort=random:99 --tap > "$BUILD/rand.tap" 2>&1
+check_contains "TAP reports the seed as a comment, not as output" \
+	"$BUILD/rand.tap" "^# sort=random:99"
+
+# The point of the feature: a test that only passes because another ran first.
+$CC $WARN $INC $FORCE $ASC tests/coupled.tcc $ENDX $LIBS -o "$BUILD/coupled" 2>/dev/null
+check "coupled tests pass in source order, hiding the dependency" 0 \
+	"$BUILD/coupled"
+check "  ... and a reordering seed exposes it" 1 \
+	"$BUILD/coupled" --sort=random:2
+check "  ... while another seed keeps the passing order" 0 \
+	"$BUILD/coupled" --sort=random:1
+
+# Random order interleaves files, so this is the same rule --sort=name exercises.
+"$BUILD/fixture" -p --sort=random:3 > "$BUILD/fx.rand" 2>&1
+check_count "random order still sets up each file once" \
+	"$BUILD/fx.rand" '\[setup\]' 1
+check_count "  ... and tears each down once" "$BUILD/fx.rand" '\[teardown' 1
+
+# The sort used to be applied before a generated main() added its tests, so it
+# did nothing at all in MODE GENERATE.
+"$EXOTIC" -o "$BUILD/sorted.c" tests/one_test.tcc tests/commas.tcc > /dev/null 2>&1
+$CC $WARN $INC -o "$BUILD/sorted" "$BUILD/sorted.c" "$ROOT/libexotic.a" 2>/dev/null
+"$BUILD/sorted" --sort=name --list-tests > "$BUILD/sorted.list" 2>&1
+if [ "$(head -1 "$BUILD/sorted.list")" = "comma_in_declaration" ]; then
+	ok "--sort=name works in generated mode too"
+else
+	notok "--sort=name works in generated mode too (got $(head -1 "$BUILD/sorted.list"))"
+fi
+
+# --------------------------------------------------------------------------
 echo "crash handling"
 # --------------------------------------------------------------------------
 

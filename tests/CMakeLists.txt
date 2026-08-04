@@ -50,6 +50,12 @@ exotic_add_tests(exotic_assert_fail_tests
 	SOURCES asserts_fail.tcc
 	NO_CTEST)
 
+# Deliberately order-dependent: passes in source order and fails in the other,
+# so it is driven from run_tests.sh with fixed seeds rather than registered.
+exotic_add_tests(exotic_coupled_tests
+	SOURCES coupled.tcc
+	NO_CTEST)
+
 # Per-file setup and teardown.  These need MODE AUTO, which compiles each .tcc
 # as its own translation unit; the generator modes reject them.
 exotic_add_tests(exotic_fixture_tests
