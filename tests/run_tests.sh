@@ -56,6 +56,40 @@ check_missing()
 	fi
 }
 
+# check_count <description> <file> <pattern> <expected>
+check_count()
+{
+	got=$(grep -c -- "$3" "$2" 2>/dev/null)
+	if [ "${got:-0}" -eq "$4" ]; then
+		ok "$1"
+	else
+		notok "$1 (found ${got:-0} of '$3', expected $4)"
+	fi
+}
+
+# line_of <file> <pattern> <first|last>
+line_of()
+{
+	if [ "$3" = "last" ]; then
+		grep -n -- "$2" "$1" 2>/dev/null | tail -1 | cut -d: -f1
+	else
+		grep -n -- "$2" "$1" 2>/dev/null | head -1 | cut -d: -f1
+	fi
+}
+
+# check_before <description> <file> <pat-a> <first|last> <pat-b> <first|last>
+check_before()
+{
+	a=$(line_of "$2" "$3" "$4")
+	b=$(line_of "$2" "$5" "$6")
+	if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then
+		ok "$1"
+	else
+		notok "$1 ($4 '$3' at ${a:-none}, $6 '$5' at ${b:-none})"
+		sed 's/^/           | /' "$2" | head -20
+	fi
+}
+
 rm -rf "$BUILD"
 mkdir -p "$BUILD/include/exotic"
 cp "$ROOT/src/autotest.h" "$BUILD/include/exotic/exotic.h"
@@ -176,8 +210,82 @@ else
 fi
 
 # --------------------------------------------------------------------------
+echo "setup and teardown"
+# --------------------------------------------------------------------------
+
+check "build a binary with two independent fixtures" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/fixture.tcc tests/fixture_other.tcc \
+	$ENDX $LIBS -o "$BUILD/fixture"
+
+"$BUILD/fixture" -p > "$BUILD/fx.out" 2>&1
+check "fixtures do not disturb the results" 0 "$BUILD/fixture"
+
+check_count "setup runs exactly once" "$BUILD/fx.out" '\[setup\]' 1
+check_count "teardown runs exactly once" "$BUILD/fx.out" '\[teardown' 1
+check_before "setup precedes the first test of its file" \
+	"$BUILD/fx.out" '\[setup\]' first '\[test one\]' first
+check_before "teardown follows the last test of its file" \
+	"$BUILD/fx.out" '\[test two\]' last '\[teardown' first
+check_before "  ... and follows that test's result line" \
+	"$BUILD/fx.out" "PASS test 'fixture_second_sees_setup'" first '\[teardown' first
+
+# Each file's hooks are keyed to that file, so the second fixture is separate.
+check_count "a second file gets its own setup" "$BUILD/fx.out" '\[other setup\]' 1
+check_before "one file's teardown precedes the next file's setup" \
+	"$BUILD/fx.out" '\[teardown' first '\[other setup\]' first
+
+# --sort=name interleaves the two files; each hook must still run once.
+"$BUILD/fixture" -p --sort=name > "$BUILD/fx.sort" 2>&1
+check_count "--sort=name still sets up once" "$BUILD/fx.sort" '\[setup\]' 1
+check_count "--sort=name still tears down once" "$BUILD/fx.sort" '\[teardown' 1
+check_before "--sort=name tears down after the file's last test" \
+	"$BUILD/fx.sort" "PASS test 'fixture_second_sees_setup'" first '\[teardown' first
+
+# A file whose tests are all filtered out must cost nothing.
+"$BUILD/fixture" -p 'fixture_first*' > "$BUILD/fx.filter" 2>&1
+check_contains "a selected file is still set up" "$BUILD/fx.filter" '\[setup\]'
+check_missing "a filtered-out file is not set up" \
+	"$BUILD/fx.filter" '\[other setup\]'
+
+"$BUILD/fixture" --list-tests > "$BUILD/fx.list" 2>&1
+check_missing "--list-tests builds no fixture" "$BUILD/fx.list" '\[setup\]'
+
+check "build the failing-setup fixture" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/fixture_fail.tcc $ENDX $LIBS \
+	-o "$BUILD/fixture_fail"
+
+check "a failed setup fails the file" 1 "$BUILD/fixture_fail"
+check_contains "  ... naming the file that could not be set up" \
+	"$BUILD/last.out" "setup failed for .*fixture_fail.tcc"
+check_count "  ... for every test in it" "$BUILD/last.out" "FAIL test" 2
+check_missing "  ... without running any of them" \
+	"$BUILD/last.out" "this must not be printed"
+check_contains "  ... and the teardown still releases the fixture" \
+	"$BUILD/last.out" "teardown ran anyway"
+
+# Under --fork each test is its own process, so the fixture is built per test.
+"$BUILD/fixture" -p --fork > "$BUILD/fx.fork" 2>&1
+check_count "--fork sets up once per test" "$BUILD/fx.fork" '\[setup\]' 2
+check_count "--fork tears down once per test" "$BUILD/fx.fork" '\[teardown' 2
+# _exit() does not flush stdio: without an explicit flush this output is lost.
+check_contains "--fork keeps what the child printed" "$BUILD/fx.fork" '\[test one\]'
+
+# Hooks need one translation unit per file, which the generator cannot give.
+check "the generator refuses EXO_SETUP" 2 \
+	"$EXOTIC" -o "$BUILD/hook.c" tests/fixture.tcc
+check_contains "  ... pointing at MODE AUTO" "$BUILD/last.err" "MODE AUTO"
+check "--standalone refuses it too" 2 \
+	"$EXOTIC" --standalone -o "$BUILD/hook.c" tests/fixture.tcc
+
+# --------------------------------------------------------------------------
 echo "C++"
 # --------------------------------------------------------------------------
+
+check "build C++ fixtures" 0 \
+	$CXX $WARN -pedantic $INC $FORCE $ASCXX tests/fixture.tcc $ENDX $LIBS \
+	-o "$BUILD/fixture_cpp"
+check "run C++ fixtures" 0 "$BUILD/fixture_cpp"
+check_contains "  ... with the setup having run" "$BUILD/last.out" '\[setup\]'
 
 check "build C++ tests, self-registering" 0 \
 	$CXX $WARN -pedantic $INC $FORCE $ASCXX tests/cpp_tests.tcc $ENDX $LIBS -o "$BUILD/auto_cpp"

@@ -35,10 +35,26 @@ exotic_add_tests(exotic_cpp_tests
 	LANGUAGE CXX
 	DISCOVER)
 
+# Per-file setup and teardown.  These need MODE AUTO, which compiles each .tcc
+# as its own translation unit; the generator modes reject them.
+exotic_add_tests(exotic_fixture_tests
+	SOURCES
+		fixture.tcc
+		fixture_other.tcc
+	DISCOVER)
+
 # Deliberately failing, so it is built but not registered as a passing test.
 exotic_add_tests(exotic_failing_tests
 	SOURCES failing.tcc
 	NO_CTEST)
+
+exotic_add_tests(exotic_fixture_fail_tests
+	SOURCES fixture_fail.tcc
+	NO_CTEST)
+
+# A setup that fails must fail the tests in its file rather than run them.
+add_test(NAME expected_setup_failure COMMAND exotic_fixture_fail_tests)
+set_tests_properties(expected_setup_failure PROPERTIES WILL_FAIL TRUE)
 
 # The failing binary must report exactly the tests that fail.
 add_test(NAME expected_failures

@@ -55,7 +55,20 @@ struct exo_test_data
 	enum exo_result result;
 	char* message;
 	double elapsed;
+	int first_in_file; /* run this file's setup before this test */
+	int last_in_file;  /* run this file's teardown after this test */
 	struct exo_test_data* next;
+};
+
+/* A setup or teardown registered by EXO_SETUP / EXO_TEARDOWN, keyed by file. */
+struct exo_hook
+{
+	exo_test_t fn;
+	const char* file; /* __FILE__, static storage: not copied */
+	int ran;
+	int failed;
+	char* message;
+	struct exo_hook* next;
 };
 
 /*
@@ -75,6 +88,10 @@ static struct
 
 /* Tests registered by the EXO_TEST constructors, before main() runs. */
 static struct exo_test_data* exotic_registry;
+
+/* Hooks registered by the EXO_SETUP / EXO_TEARDOWN constructors. */
+static struct exo_hook* exotic_setups;
+static struct exo_hook* exotic_teardowns;
 
 /* Failure message recorded by the assertion macros for the running test. */
 static char exotic_message[EXOTIC_MSG_MAX];
@@ -216,6 +233,66 @@ void exotic_register(exo_test_t test, const char* name, const char* file, int li
 
 	for (tail = exotic_registry; tail->next; tail = tail->next) { }
 	tail->next = entry;
+}
+
+
+static void exotic_register_hook(struct exo_hook** list, exo_test_t fn, const char* file)
+{
+	struct exo_hook* entry;
+	struct exo_hook* tail;
+
+	if (!fn || !file) return;
+
+	/* One hook per file.  The macro makes a second one in the same translation
+	 * unit a redefinition error, so this only guards against oddities such as
+	 * the same source being compiled into the binary twice. */
+	for (entry = *list; entry; entry = entry->next)
+	{
+		if (strcmp(entry->file, file) == 0) return;
+	}
+
+	entry = (struct exo_hook*) calloc(1, sizeof(struct exo_hook));
+	if (!entry)
+	{
+		fprintf(stderr, "exotic: out of memory registering a hook for '%s'\n", file);
+		exit(2);
+	}
+
+	entry->fn = fn;
+	entry->file = file;
+
+	if (!*list)
+	{
+		*list = entry;
+		return;
+	}
+
+	for (tail = *list; tail->next; tail = tail->next) { }
+	tail->next = entry;
+}
+
+
+void exotic_register_setup(exo_test_t fn, const char* file)
+{
+	exotic_register_hook(&exotic_setups, fn, file);
+}
+
+
+void exotic_register_teardown(exo_test_t fn, const char* file)
+{
+	exotic_register_hook(&exotic_teardowns, fn, file);
+}
+
+
+static struct exo_hook* exotic_find_hook(struct exo_hook* list, const char* file)
+{
+	if (!file) return NULL;
+
+	for (; list; list = list->next)
+	{
+		if (strcmp(list->file, file) == 0) return list;
+	}
+	return NULL;
 }
 
 
@@ -568,6 +645,104 @@ static enum exo_result exotic_invoke(struct exo_test_data* test)
 }
 
 
+/* Runs a setup or teardown body.  Returns what the hook returned. */
+static int exotic_invoke_hook(struct exo_hook* hook)
+{
+	int ok;
+
+	exotic_message[0] = '\0';
+	exotic_message_set = 0;
+	exotic_running = hook->file;
+
+	ok = hook->fn();
+
+	exotic_running = NULL;
+
+	if (!ok && exotic_message_set && !hook->message)
+		hook->message = exotic_strdup(exotic_message);
+
+	return ok;
+}
+
+
+static void exotic_file_setup(const char* file)
+{
+	struct exo_hook* hook = exotic_find_hook(exotic_setups, file);
+
+	if (!hook || hook->ran) return;
+
+	hook->ran = 1;
+
+	if (exotic_invoke_hook(hook)) return;
+
+	hook->failed = 1;
+
+	if (!hook->message)
+	{
+		char note[EXOTIC_MSG_MAX];
+		snprintf(note, sizeof(note), "setup failed for %s", file);
+		hook->message = exotic_strdup(note);
+	}
+}
+
+
+/* Teardown runs even when setup failed, so a partial fixture is still released. */
+static void exotic_file_teardown(const char* file)
+{
+	struct exo_hook* hook = exotic_find_hook(exotic_teardowns, file);
+
+	if (!hook || hook->ran) return;
+
+	hook->ran = 1;
+	(void) exotic_invoke_hook(hook); /* by contract the return value is ignored */
+}
+
+
+/*
+ * Marks the first and last selected test of each file, so that a hook runs
+ * exactly once whatever order --sort put the tests in.  Skipped entirely when
+ * nothing registered a hook, so an existing suite pays nothing for this.
+ */
+static void exotic_mark_file_boundaries(struct exotic_handle* handle)
+{
+	struct exo_test_data* test;
+
+	if (!exotic_setups && !exotic_teardowns) return;
+
+	for (test = handle->first; test; test = test->next)
+	{
+		struct exo_test_data* other;
+		int earlier = 0;
+		int later = 0;
+
+		if (!test->file || !exotic_selected(test->name)) continue;
+
+		for (other = handle->first; other && other != test; other = other->next)
+		{
+			if (other->file && exotic_selected(other->name)
+				&& strcmp(other->file, test->file) == 0)
+			{
+				earlier = 1;
+				break;
+			}
+		}
+
+		for (other = test->next; other; other = other->next)
+		{
+			if (other->file && exotic_selected(other->name)
+				&& strcmp(other->file, test->file) == 0)
+			{
+				later = 1;
+				break;
+			}
+		}
+
+		test->first_in_file = !earlier;
+		test->last_in_file  = !later;
+	}
+}
+
+
 #ifdef EXOTIC_HAVE_POSIX
 /* Runs the test in a child process, so that a crash fails only that test. */
 static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
@@ -591,15 +766,42 @@ static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
 	if (pid == 0)
 	{
 		enum exo_result result;
+		struct exo_hook* setup    = exotic_find_hook(exotic_setups, test->file);
+		struct exo_hook* teardown = exotic_find_hook(exotic_teardowns, test->file);
 
 		close(fds[0]);
-		result = exotic_invoke(test);
+
+		/* The hooks run here rather than in the parent, so that the fixture
+		 * lives and dies with the process the test runs in. */
+		if (setup && !exotic_invoke_hook(setup))
+		{
+			if (!exotic_message_set)
+			{
+				snprintf(exotic_message, sizeof(exotic_message),
+					"setup failed for %s", test->file ? test->file : "?");
+				exotic_message_set = 1;
+			}
+			result = exo_fail;
+		}
+		else
+		{
+			result = exotic_invoke(test);
+		}
+
+		/* Report before tearing down: a hook resets the message buffer. */
 		if (exotic_message_set)
 		{
 			ssize_t ignored = write(fds[1], exotic_message, strlen(exotic_message));
 			(void) ignored;
 		}
+
+		if (teardown) (void) exotic_invoke_hook(teardown);
+
 		close(fds[1]);
+
+		/* _exit() does not flush stdio, so without this everything the test or
+		 * its hooks printed dies with the child. */
+		fflush(NULL);
 		_exit(result == exo_pass ? 0 : 1);
 	}
 
@@ -716,6 +918,32 @@ static int exotic_write_junit(struct exotic_handle* handle, const char* path)
 }
 
 
+static void exotic_free_hooks(void)
+{
+	struct exo_hook* lists[2];
+	int n;
+
+	lists[0] = exotic_setups;
+	lists[1] = exotic_teardowns;
+
+	for (n = 0; n < 2; n++)
+	{
+		struct exo_hook* hook = lists[n];
+
+		while (hook)
+		{
+			struct exo_hook* next = hook->next;
+			free(hook->message);
+			free(hook);
+			hook = next;
+		}
+	}
+
+	exotic_setups = NULL;
+	exotic_teardowns = NULL;
+}
+
+
 static void exotic_free_tests(struct exotic_handle* handle)
 {
 	struct exo_test_data* test = handle->first;
@@ -753,7 +981,10 @@ int exotic_run(struct exotic_handle* handle)
 		{
 			if (exotic_selected(test->name)) printf("%s\n", test->name);
 		}
+		/* Deliberately without running any hook: listing must not build a
+		 * fixture. */
 		exotic_free_tests(handle);
+		exotic_free_hooks();
 		return 0;
 	}
 
@@ -770,9 +1001,12 @@ int exotic_run(struct exotic_handle* handle)
 
 	exotic_install_handlers();
 
+	exotic_mark_file_boundaries(handle);
+
 	for (test = handle->first; test; test = test->next)
 	{
 		clock_t started;
+		struct exo_hook* setup = NULL;
 
 		if (!exotic_selected(test->name)) continue;
 
@@ -780,16 +1014,37 @@ int exotic_run(struct exotic_handle* handle)
 		 * test takes the process down. */
 		fflush(stdout);
 
-		started = clock();
-#ifdef EXOTIC_HAVE_POSIX
-		if (exotic_config.fork_tests)
-			test->result = exotic_invoke_forked(test);
+		/* Under --fork the hooks run inside the child instead, around the one
+		 * test it was forked for. */
+		if (!exotic_config.fork_tests)
+		{
+			if (test->first_in_file) exotic_file_setup(test->file);
+			setup = exotic_find_hook(exotic_setups, test->file);
+		}
+
+		if (setup && setup->failed)
+		{
+			/* Fail the test rather than run it against a fixture that does not
+			 * exist. */
+			test->message = exotic_strdup(setup->message);
+			test->result = exo_fail;
+		}
 		else
-			test->result = exotic_invoke(test);
+		{
+			/* Timed around the test alone: a shared fixture is not this test's
+			 * cost, and charging it to whichever test happened to be first
+			 * would make the report misleading. */
+			started = clock();
+#ifdef EXOTIC_HAVE_POSIX
+			if (exotic_config.fork_tests)
+				test->result = exotic_invoke_forked(test);
+			else
+				test->result = exotic_invoke(test);
 #else
-		test->result = exotic_invoke(test);
+			test->result = exotic_invoke(test);
 #endif
-		test->elapsed = (double) (clock() - started) / (double) CLOCKS_PER_SEC;
+			test->elapsed = (double) (clock() - started) / (double) CLOCKS_PER_SEC;
+		}
 
 		number++;
 
@@ -817,6 +1072,11 @@ int exotic_run(struct exotic_handle* handle)
 				if (test->message) printf("    %s\n", test->message);
 			}
 		}
+
+		/* After reporting, so that anything the teardown prints does not appear
+		 * to belong to the test that happened to be last. */
+		if (!exotic_config.fork_tests && test->last_in_file)
+			exotic_file_teardown(test->file);
 	}
 
 	handle->current = NULL;
@@ -841,6 +1101,7 @@ int exotic_run(struct exotic_handle* handle)
 		status = 2;
 
 	exotic_free_tests(handle);
+	exotic_free_hooks();
 	free((void*) exotic_config.filters);
 	exotic_config.filters = NULL;
 

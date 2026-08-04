@@ -136,6 +136,23 @@ foreach my $file (@files)
 	my $stripped = strip_comments($source);
 	my $found = 0;
 
+	my $include_name = defined $include_prefix ? "$include_prefix/$file" : $file;
+
+	#
+	# Hooks are per translation unit, and this mode concatenates every input
+	# into one.  Two files would collide on the hook's static name, and the
+	# generated main() cannot reach a static hook to call it anyway, so refuse
+	# rather than emit something that silently never builds the fixture.
+	#
+	if ($stripped =~ /\bEXO_(SETUP|TEARDOWN)\s*\(/)
+	{
+		my $macro = "EXO_$1";
+		my $line  = 1 + (substr($stripped, 0, $-[0]) =~ tr/\n//);
+		fatal("$macro at $file:$line is not supported by the code generator "
+		    . "(it needs one translation unit per file) - build this suite with "
+		    . "exotic_add_tests(... MODE AUTO), which is the default");
+	}
+
 	# \bEXO_TEST\s*\( deliberately does not match EXO_TEST_DISABLED(.
 	while ($stripped =~ /\bEXO_TEST\s*\(\s*(\w+)\s*,/gs)
 	{
@@ -149,13 +166,13 @@ foreach my $file (@files)
 		}
 
 		$seen{$name} = "$file:$line";
-		push(@tests, $name);
+		push(@tests, { name => $name, file => $include_name, line => $line });
 		$found++;
 	}
 
 	next unless $found;
 
-	push(@includes, defined $include_prefix ? "$include_prefix/$file" : $file);
+	push(@includes, $include_name);
 }
 
 if (!@tests && !$allow_empty)
@@ -165,7 +182,7 @@ if (!@tests && !$allow_empty)
 
 if ($list_only)
 {
-	print "$_\n" foreach @tests;
+	print "$_->{name}\n" foreach @tests;
 	exit 0;
 }
 
@@ -206,7 +223,8 @@ if (@tests)
 	$out .= "\t/* Register the tests to be run */\n";
 	foreach my $test (@tests)
 	{
-		$out .= "\texotic_add_test(&handle, &exotic_test_$test, \"$test\");\n";
+		$out .= "\texotic_add_test(&handle, &exotic_test_$test->{name}, "
+		     .  "\"$test->{name}\");\n";
 	}
 }
 else

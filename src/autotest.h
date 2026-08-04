@@ -65,6 +65,27 @@ extern void exotic_register(exo_test_t test, const char* name, const char* file,
 extern void exotic_assert_failed(const char* file, int line, const char* expr);
 extern void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...);
 
+/* Since 0.6.0 */
+
+/*
+ * Per-file setup and teardown, registered by the EXO_SETUP and EXO_TEARDOWN
+ * constructors and keyed by the __FILE__ they were written in.
+ *
+ * Setup runs once, immediately before the first test from its file that is
+ * actually going to run, so a file whose tests are all filtered out costs
+ * nothing.  Teardown runs once, after the last one.  A setup returning zero
+ * fails every test in its file without running them, and the teardown still
+ * runs, so that a partially built fixture is released.  A teardown's return
+ * value is ignored.
+ *
+ * The registration function is taken by pointer in the C++ registrar below, so
+ * the typedef has to live in here to carry C language linkage.
+ */
+typedef void (*exotic_hook_reg_t)(exo_test_t fn, const char* file);
+
+extern void exotic_register_setup(exo_test_t fn, const char* file);
+extern void exotic_register_teardown(exo_test_t fn, const char* file);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
@@ -148,6 +169,110 @@ struct exotic_registrar
 #ifndef EXO_TEST_DISABLED
 #define EXO_TEST_DISABLED(NAME, ...) \
 	EXO_LINKAGE int exotic_test_ ## NAME (void) __VA_ARGS__
+#endif
+
+/*
+ * Setup and teardown registration.
+ *
+ * Deliberately not gated on EXOTIC_NO_AUTOREG.  That macro exists so that the
+ * generated main() does not register the tests it already lists explicitly, but
+ * a hook is static and so can never be named from generated code -- leaving
+ * these constructors live is what lets MODE GENERATE and MODE STANDALONE run
+ * hooks without any change to the generator.
+ *
+ * The hook itself is static, so that one per translation unit collides with
+ * nothing, and a second one in the same file is a plain redefinition error.
+ * It still needs C language linkage for the conversion to exo_test_t, and
+ * `extern "C" static` is ill-formed, hence the block form below.
+ */
+#if defined(EXOTIC_NO_AUTOREG)
+
+/*
+ * The code generator concatenates every input into a single translation unit
+ * and writes a main() that names each test explicitly.  It can do neither for a
+ * hook: two files would collide on the static name, and generated code cannot
+ * name a static function to call it.  Failing here is deliberate -- the
+ * alternative is a fixture that is quietly never built.  Use MODE AUTO.
+ */
+#  define EXO_HOOK_LINKAGE_BEGIN
+#  define EXO_HOOK_LINKAGE_END
+#  define EXO_REGISTER_HOOK(KIND) \
+	typedef int exotic_ ## KIND ## _needs_mode_auto_not_the_generator[-1];
+
+#elif defined(__cplusplus)
+
+#  define EXO_HOOK_LINKAGE_BEGIN extern "C" {
+#  define EXO_HOOK_LINKAGE_END   }
+
+struct exotic_hook_registrar
+{
+	exotic_hook_registrar(exotic_hook_reg_t reg, exo_test_t fn, const char* file)
+	{
+		reg(fn, file);
+	}
+};
+
+#  define EXO_REGISTER_HOOK(KIND) \
+	static const exotic_hook_registrar exotic_hook_reg_ ## KIND ( \
+		exotic_register_ ## KIND, exotic_hook_ ## KIND, __FILE__);
+
+#elif defined(__GNUC__) || defined(__clang__) || defined(__INTEL_COMPILER)
+
+#  define EXO_HOOK_LINKAGE_BEGIN
+#  define EXO_HOOK_LINKAGE_END
+#  define EXO_REGISTER_HOOK(KIND) \
+	static void exotic_hook_ctor_ ## KIND (void) __attribute__((constructor)); \
+	static void exotic_hook_ctor_ ## KIND (void) \
+	{ \
+		exotic_register_ ## KIND (exotic_hook_ ## KIND, __FILE__); \
+	}
+
+#elif defined(_MSC_VER)
+
+#  define EXO_HOOK_LINKAGE_BEGIN
+#  define EXO_HOOK_LINKAGE_END
+#  pragma section(".CRT$XCU", read)
+#  define EXO_REGISTER_HOOK(KIND) \
+	static void __cdecl exotic_hook_ctor_ ## KIND (void); \
+	__declspec(allocate(".CRT$XCU")) void (__cdecl* exotic_hook_ctorp_ ## KIND)(void) \
+		= exotic_hook_ctor_ ## KIND; \
+	static void __cdecl exotic_hook_ctor_ ## KIND (void) \
+	{ \
+		exotic_register_ ## KIND (exotic_hook_ ## KIND, __FILE__); \
+	}
+
+#else
+
+/*
+ * Unknown C compiler.  Tests fall back to the code generator, but a hook cannot:
+ * it is static, so no generated main() can reach it.  Failing to build is the
+ * only honest outcome -- silently never running a fixture is worse.
+ */
+#  define EXO_HOOK_LINKAGE_BEGIN
+#  define EXO_HOOK_LINKAGE_END
+#  define EXO_REGISTER_HOOK(KIND) \
+	typedef int exotic_ ## KIND ## _requires_constructor_support[-1];
+
+#endif
+
+/*
+ * EXO_SETUP({ ... }) / EXO_TEARDOWN({ ... })
+ *
+ * At most one of each per translation unit, run once around that file's tests.
+ * Setup returns non-zero on success, exactly as a test does.
+ */
+#ifndef EXO_SETUP
+#define EXO_SETUP(...) \
+	EXO_HOOK_LINKAGE_BEGIN static int exotic_hook_setup(void); EXO_HOOK_LINKAGE_END \
+	EXO_REGISTER_HOOK(setup) \
+	EXO_HOOK_LINKAGE_BEGIN static int exotic_hook_setup(void) __VA_ARGS__ EXO_HOOK_LINKAGE_END
+#endif
+
+#ifndef EXO_TEARDOWN
+#define EXO_TEARDOWN(...) \
+	EXO_HOOK_LINKAGE_BEGIN static int exotic_hook_teardown(void); EXO_HOOK_LINKAGE_END \
+	EXO_REGISTER_HOOK(teardown) \
+	EXO_HOOK_LINKAGE_BEGIN static int exotic_hook_teardown(void) __VA_ARGS__ EXO_HOOK_LINKAGE_END
 #endif
 
 /*
