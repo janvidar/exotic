@@ -341,6 +341,63 @@ else
 fi
 
 # --------------------------------------------------------------------------
+echo "skipping"
+# --------------------------------------------------------------------------
+
+check "build a binary that skips" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/skipping.tcc $ENDX $LIBS -o "$BUILD/skipping"
+
+# A real failure is present, so the run still fails; the skip is not what did it.
+check "a skip alongside a failure still exits 1" 1 "$BUILD/skipping"
+check_contains "  ... reporting the skip with its reason" \
+	"$BUILD/last.out" "SKIP test 'skip_when_the_machine_cannot'.*no multicast route"
+check_contains "  ... counting it separately from passes and failures" \
+	"$BUILD/last.out" "Tests skipped: *1"
+check_contains "  ... and returning zero is still a failure" \
+	"$BUILD/last.out" "FAIL test 'skip_is_not_implied_by_returning_zero'"
+
+check "passes and skips alone exit 0" 0 \
+	"$BUILD/skipping" 'skip_when*' 'skip_does*'
+
+check "build a binary where everything skips" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/skipping_only.tcc $ENDX $LIBS \
+	-o "$BUILD/skipping_only"
+# 77 is the autotools convention, and what SKIP_RETURN_CODE is set to.
+check "a wholly skipped run exits 77" 77 "$BUILD/skipping_only"
+
+check "build a fixture whose setup skips" 0 \
+	$CC $WARN $INC $FORCE $ASC tests/skipping_setup.tcc $ENDX $LIBS \
+	-o "$BUILD/skipping_setup"
+check "a setup that skips skips its file" 77 "$BUILD/skipping_setup"
+check_count "  ... for every test in it" "$BUILD/last.out" "SKIP test" 2
+check_missing "  ... without running any of them" \
+	"$BUILD/last.out" "this must not be printed"
+check_contains "  ... and the teardown still runs" \
+	"$BUILD/last.out" "teardown after a skipped setup"
+
+"$BUILD/skipping" --tap > "$BUILD/skip.tap" 2>&1
+check_contains "TAP spells a skip as TAP 13 does" \
+	"$BUILD/skip.tap" "^ok 1 - skip_when_the_machine_cannot # SKIP no multicast"
+check_contains "  ... and still counts it in the plan" "$BUILD/skip.tap" "1\.\.3"
+
+"$BUILD/skipping" --junit="$BUILD/skip.xml" > /dev/null 2>&1
+check_contains "JUnit emits a skipped element" "$BUILD/skip.xml" "<skipped message="
+check_contains "  ... with the reason" "$BUILD/skip.xml" "no multicast route"
+check_contains "  ... and a suite-level count" "$BUILD/skip.xml" "skipped=\"1\""
+if command -v xmllint > /dev/null 2>&1; then
+	check "JUnit skip report is well-formed XML" 0 xmllint --noout "$BUILD/skip.xml"
+fi
+
+# The skip has to survive the process boundary --fork puts between the test and
+# the reporting.
+check "--fork carries a wholly skipped run out as 77" 77 \
+	"$BUILD/skipping_only" --fork
+"$BUILD/skipping" --fork > "$BUILD/skip.fork" 2>&1
+check_contains "--fork keeps the skip reason" \
+	"$BUILD/skip.fork" "SKIP test 'skip_when_the_machine_cannot'.*no multicast route"
+check "--fork skips a file whose setup skipped" 77 "$BUILD/skipping_setup" --fork
+
+# --------------------------------------------------------------------------
 echo "crash handling"
 # --------------------------------------------------------------------------
 

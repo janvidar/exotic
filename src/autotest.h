@@ -86,6 +86,19 @@ typedef void (*exotic_hook_reg_t)(exo_test_t fn, const char* file);
 extern void exotic_register_setup(exo_test_t fn, const char* file);
 extern void exotic_register_teardown(exo_test_t fn, const char* file);
 
+/*
+ * Record that the running test could not run here, and why.
+ *
+ * Every non-zero return already passes and zero already fails, so there is no
+ * spare return value for a third outcome; a skip is recorded out of band, the
+ * same way an assertion failure is.  A test that returns zero without calling
+ * this fails exactly as it did before.
+ *
+ * A setup may skip too, which skips every test in its file rather than failing
+ * them.
+ */
+extern void exotic_skip(const char* file, int line, const char* reason);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
@@ -316,5 +329,18 @@ struct exotic_hook_registrar
 		exotic_assert_failed(__FILE__, __LINE__, (msg)); \
 		return 0; \
 	} while (0)
+
+/*
+ * Leave the test unrun and say why, for something the machine cannot provide
+ * rather than something the code got wrong.  Reported as neither a pass nor a
+ * failure, and never on its own a reason for a non-zero exit status.
+ */
+#ifndef EXO_SKIP
+#define EXO_SKIP(reason) \
+	do { \
+		exotic_skip(__FILE__, __LINE__, (reason)); \
+		return 0; \
+	} while (0)
+#endif
 
 #endif /* HAVE_EXOTIC_AUTOTEST_H */

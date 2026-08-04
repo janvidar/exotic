@@ -43,6 +43,17 @@ exotic_add_tests(exotic_fixture_tests
 		fixture_other.tcc
 	DISCOVER)
 
+# A skip has to reach CTest as "Skipped" rather than as a pass, through the
+# SKIP_RETURN_CODE property exotic_add_tests() sets.  Both registration paths
+# set it, so both are exercised.
+exotic_add_tests(exotic_skipping_discovered
+	SOURCES skipping_only.tcc
+	PREFIX skipped.
+	DISCOVER)
+
+exotic_add_tests(exotic_skipping_bulk
+	SOURCES skipping_only.tcc)
+
 # Deliberately failing, so it is built but not registered as a passing test.
 exotic_add_tests(exotic_failing_tests
 	SOURCES failing.tcc

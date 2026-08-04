@@ -44,7 +44,15 @@ static void exotic_version(void)
 
 #define EXOTIC_MSG_MAX 1024
 
-enum exo_result { exo_not_run = 0, exo_pass, exo_fail, exo_crash };
+enum exo_result { exo_not_run = 0, exo_pass, exo_fail, exo_crash, exo_skip };
+
+/*
+ * Exit status for a run in which everything that ran was skipped.  77 is the
+ * autotools convention, and what CTest's SKIP_RETURN_CODE property is set to by
+ * exotic_add_tests(), so that a skip shows up as "Skipped" rather than passed.
+ * Also used by a forked child to tell the parent it skipped.
+ */
+#define EXOTIC_EXIT_SKIP 77
 
 struct exo_test_data
 {
@@ -67,6 +75,7 @@ struct exo_hook
 	const char* file; /* __FILE__, static storage: not copied */
 	int ran;
 	int failed;
+	int skipped;
 	char* message;
 	struct exo_hook* next;
 };
@@ -96,6 +105,14 @@ static struct exo_hook* exotic_teardowns;
 /* Failure message recorded by the assertion macros for the running test. */
 static char exotic_message[EXOTIC_MSG_MAX];
 static int exotic_message_set;
+
+/*
+ * Skip recorded by EXO_SKIP for the running test, and the count for the run.
+ * Both are private: struct exotic_handle's layout is ABI.
+ */
+static char exotic_skip_reason[EXOTIC_MSG_MAX];
+static int exotic_skip_set;
+static unsigned int exotic_skip_count;
 
 /* Identifies the running test if it takes the process down with it. */
 static const char* exotic_running;
@@ -197,6 +214,23 @@ void exotic_assert_failed_fmt(const char* file, int line, const char* fmt, ...)
 	va_end(args);
 
 	exotic_message_set = 1;
+}
+
+
+void exotic_skip(const char* file, int line, const char* reason)
+{
+	if (exotic_skip_set) return; /* keep the first reason */
+
+	snprintf(exotic_skip_reason, sizeof(exotic_skip_reason), "%s",
+		reason ? reason : "no reason given");
+	exotic_skip_set = 1;
+
+	/* Taken for symmetry with exotic_assert_failed(), and so that the location
+	 * is available later without changing the signature.  A skip reason is a
+	 * sentence about the machine rather than about a line of code, and the test
+	 * name already says where to look, so it is not reported. */
+	(void) file;
+	(void) line;
 }
 
 
@@ -335,7 +369,7 @@ static struct exo_test_data* exotic_sort(struct exo_test_data* list)
 
 static void exotic_summary(struct exotic_handle* handle)
 {
-	int total     = (int) (handle->pass + handle->fail);
+	int total     = (int) (handle->pass + handle->fail + exotic_skip_count);
 	int pass_rate = total ? (int) (100 * handle->pass / total) : 0;
 	int fail_rate = total ? (int) (100 * handle->fail / total) : 0;
 
@@ -345,6 +379,9 @@ static void exotic_summary(struct exotic_handle* handle)
 	printf(" * Total tests run:  %8d\n", total);
 	printf(" * Tests passed:     %8d (~%d%%)\n", (int) handle->pass, pass_rate);
 	printf(" * Tests failed:     %8d (~%d%%)\n", (int) handle->fail, fail_rate);
+	/* Only when there are any, so that existing output is unchanged. */
+	if (exotic_skip_count)
+		printf(" * Tests skipped:    %8d\n", (int) exotic_skip_count);
 	printf("--------------------------------------------\n");
 }
 
@@ -396,6 +433,7 @@ int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 
 	memset(handle, 0, sizeof(struct exotic_handle));
 	memset(&exotic_config, 0, sizeof(exotic_config));
+	exotic_skip_count = 0;
 
 	if (argc > 1)
 	{
@@ -632,11 +670,21 @@ static enum exo_result exotic_invoke(struct exo_test_data* test)
 
 	exotic_message[0] = '\0';
 	exotic_message_set = 0;
+	exotic_skip_reason[0] = '\0';
+	exotic_skip_set = 0;
 	exotic_running = test->name;
 
 	passed = test->test();
 
 	exotic_running = NULL;
+
+	/* A recorded skip wins over the return value: a test that went to the
+	 * trouble of saying it could not run here is not claiming to have passed. */
+	if (exotic_skip_set)
+	{
+		test->message = exotic_strdup(exotic_skip_reason);
+		return exo_skip;
+	}
 
 	if (passed) return exo_pass;
 
@@ -652,16 +700,28 @@ static int exotic_invoke_hook(struct exo_hook* hook)
 
 	exotic_message[0] = '\0';
 	exotic_message_set = 0;
+	exotic_skip_reason[0] = '\0';
+	exotic_skip_set = 0;
 	exotic_running = hook->file;
 
 	ok = hook->fn();
 
 	exotic_running = NULL;
 
-	if (!ok && exotic_message_set && !hook->message)
-		hook->message = exotic_strdup(exotic_message);
+	if (ok) return 1;
 
-	return ok;
+	/* A setup that skips skips its file, rather than failing it. */
+	if (exotic_skip_set && !hook->message)
+	{
+		hook->skipped = 1;
+		hook->message = exotic_strdup(exotic_skip_reason);
+	}
+	else if (exotic_message_set && !hook->message)
+	{
+		hook->message = exotic_strdup(exotic_message);
+	}
+
+	return 0;
 }
 
 
@@ -775,17 +835,29 @@ static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
 		 * lives and dies with the process the test runs in. */
 		if (setup && !exotic_invoke_hook(setup))
 		{
-			if (!exotic_message_set)
+			result = setup->skipped ? exo_skip : exo_fail;
+			if (setup->message)
+			{
+				snprintf(exotic_message, sizeof(exotic_message), "%s", setup->message);
+			}
+			else
 			{
 				snprintf(exotic_message, sizeof(exotic_message),
 					"setup failed for %s", test->file ? test->file : "?");
-				exotic_message_set = 1;
 			}
-			result = exo_fail;
+			exotic_message_set = 1;
 		}
 		else
 		{
 			result = exotic_invoke(test);
+
+			/* exotic_invoke() keeps the reason on the test, which the parent
+			 * cannot see: send it over the pipe instead. */
+			if (result == exo_skip && test->message)
+			{
+				snprintf(exotic_message, sizeof(exotic_message), "%s", test->message);
+				exotic_message_set = 1;
+			}
 		}
 
 		/* Report before tearing down: a hook resets the message buffer. */
@@ -802,7 +874,9 @@ static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
 		/* _exit() does not flush stdio, so without this everything the test or
 		 * its hooks printed dies with the child. */
 		fflush(NULL);
-		_exit(result == exo_pass ? 0 : 1);
+
+		if (result == exo_pass) _exit(0);
+		_exit(result == exo_skip ? EXOTIC_EXIT_SKIP : 1);
 	}
 
 	close(fds[1]);
@@ -831,6 +905,7 @@ static enum exo_result exotic_invoke_forked(struct exo_test_data* test)
 	}
 
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return exo_pass;
+	if (WIFEXITED(status) && WEXITSTATUS(status) == EXOTIC_EXIT_SKIP) return exo_skip;
 	return exo_fail;
 }
 #endif
@@ -865,7 +940,7 @@ static int exotic_write_junit(struct exotic_handle* handle, const char* path)
 {
 	struct exo_test_data* test;
 	FILE* out = fopen(path, "w");
-	int total = (int) (handle->pass + handle->fail);
+	int total = (int) (handle->pass + handle->fail + exotic_skip_count);
 
 	if (!out)
 	{
@@ -874,9 +949,10 @@ static int exotic_write_junit(struct exotic_handle* handle, const char* path)
 	}
 
 	fprintf(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-	fprintf(out, "<testsuites tests=\"%d\" failures=\"%u\">\n", total, handle->fail);
-	fprintf(out, "\t<testsuite name=\"exotic\" tests=\"%d\" failures=\"%u\" errors=\"0\">\n",
-		total, handle->fail);
+	fprintf(out, "<testsuites tests=\"%d\" failures=\"%u\" skipped=\"%u\">\n",
+		total, handle->fail, exotic_skip_count);
+	fprintf(out, "\t<testsuite name=\"exotic\" tests=\"%d\" failures=\"%u\" errors=\"0\""
+		" skipped=\"%u\">\n", total, handle->fail, exotic_skip_count);
 
 	for (test = handle->first; test; test = test->next)
 	{
@@ -896,6 +972,14 @@ static int exotic_write_junit(struct exotic_handle* handle, const char* path)
 		if (test->result == exo_pass)
 		{
 			fprintf(out, "/>\n");
+			continue;
+		}
+
+		if (test->result == exo_skip)
+		{
+			fprintf(out, ">\n\t\t\t<skipped message=\"");
+			exotic_xml_escape(out, test->message ? test->message : "no reason given");
+			fprintf(out, "\"/>\n\t\t</testcase>\n");
 			continue;
 		}
 
@@ -1024,10 +1108,10 @@ int exotic_run(struct exotic_handle* handle)
 
 		if (setup && setup->failed)
 		{
-			/* Fail the test rather than run it against a fixture that does not
-			 * exist. */
+			/* Do not run the test against a fixture that does not exist.  A
+			 * setup that skipped skips its tests; one that failed fails them. */
 			test->message = exotic_strdup(setup->message);
-			test->result = exo_fail;
+			test->result = setup->skipped ? exo_skip : exo_fail;
 		}
 		else
 		{
@@ -1048,7 +1132,26 @@ int exotic_run(struct exotic_handle* handle)
 
 		number++;
 
-		if (test->result == exo_pass)
+		if (test->result == exo_skip)
+		{
+			/* Counted privately: the handle's layout is ABI, and a skip must
+			 * never reach handle->fail or it would change the exit status. */
+			exotic_skip_count++;
+			if (exotic_config.tap)
+			{
+				printf("ok %d - %s # SKIP %s\n", number, test->name,
+					test->message ? test->message : "no reason given");
+			}
+			/* Shown unless the run asked for the summary alone: a skip nobody
+			 * sees is the problem this is here to solve. */
+			if (handle->config_show_pass == cfg_on || handle->config_show_fail == cfg_on)
+			{
+				printf("* SKIP test '%s'", test->name);
+				if (test->message) printf("  (%s)", test->message);
+				printf("\n");
+			}
+		}
+		else if (test->result == exo_pass)
 		{
 			handle->pass++;
 			if (exotic_config.tap) printf("ok %d - %s\n", number, test->name);
@@ -1108,5 +1211,15 @@ int exotic_run(struct exotic_handle* handle)
 	fflush(stdout);
 
 	if (status) return status;
-	return handle->fail ? 1 : 0;
+	if (handle->fail) return 1;
+
+	/*
+	 * Nothing ran but skips.  Reported distinctly so that CTest, told about
+	 * SKIP_RETURN_CODE by exotic_add_tests(), shows "Skipped" instead of a
+	 * pass.  Unreachable for a suite that never calls exotic_skip(), so no
+	 * existing binary changes its exit status.
+	 */
+	if (exotic_skip_count && !handle->pass) return EXOTIC_EXIT_SKIP;
+
+	return 0;
 }

@@ -42,6 +42,12 @@ foreach(name IN LISTS test_names)
 	endforeach()
 	string(APPEND script " \"${name}\")\n")
 
+	# 77 is what the binary exits with when the test it was asked to run
+	# skipped, so ctest reports it as "Skipped" instead of "Passed".
+	string(APPEND script
+		"set_tests_properties(\"${EXOTIC_TEST_PREFIX}${name}\""
+		" PROPERTIES SKIP_RETURN_CODE 77)\n")
+
 	if(EXOTIC_WORKING_DIRECTORY)
 		string(APPEND script
 			"set_tests_properties(\"${EXOTIC_TEST_PREFIX}${name}\""

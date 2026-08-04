@@ -204,5 +204,11 @@ function(exotic_add_tests target)
 		add_test(NAME ${EXO_PREFIX}${target}
 			COMMAND ${target} ${EXO_ARGS}
 			WORKING_DIRECTORY "${EXO_WORKING_DIRECTORY}")
+
+		# exotic exits 77 when everything that ran was skipped, so that ctest
+		# shows "Skipped" rather than a pass.  Unreachable unless a test calls
+		# EXO_SKIP, so this changes nothing for a suite that does not.
+		set_tests_properties(${EXO_PREFIX}${target}
+			PROPERTIES SKIP_RETURN_CODE 77)
 	endif()
 endfunction()
