@@ -199,7 +199,19 @@ function(exotic_add_tests target)
 		set(ctest_include "${CMAKE_CURRENT_BINARY_DIR}/${target}_tests.cmake")
 
 		# Must exist at configure time: ctest reads it before the first build.
-		file(WRITE "${ctest_include}" "")
+		#
+		# Created only when it is not already there, and that matters more than it
+		# looks. The list is written by the POST_BUILD step below, which runs only
+		# when the target is relinked - so truncating here on every configure means
+		# that any reconfigure relinking nothing leaves every one of these files
+		# empty. ctest then finds no cases in this directory, runs whatever else is
+		# registered, and reports success: a suite of a thousand tests silently
+		# becomes a suite of none, which is the one failure a test runner must not
+		# have. A list left over from the previous build is stale at worst, and a
+		# stale entry names a binary that is gone and fails where it can be seen.
+		if(NOT EXISTS "${ctest_include}")
+			file(WRITE "${ctest_include}" "")
+		endif()
 
 		add_custom_command(TARGET ${target} POST_BUILD
 			COMMAND "${CMAKE_COMMAND}"
