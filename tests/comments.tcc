@@ -1,5 +1,5 @@
-/* Regression: the generator used to drop any line containing "/*", including
- * the code in front of it, and treated "/*" inside a string literal as the
+/* Regression: the generator used to drop any line containing "/" "*", including
+ * the code in front of it, and treated "/" "*" inside a string literal as the
  * start of a comment - swallowing every test until the next "*" "/".
  *
  * Note the apostrophe in "doesn't": it must not start a character literal. */
