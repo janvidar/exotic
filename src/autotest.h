@@ -156,7 +156,7 @@ struct exotic_registrar
 #  pragma section(".CRT$XCU", read)
 #  define EXO_REGISTER(NAME) \
 	static void __cdecl exotic_reg_ ## NAME (void); \
-	__declspec(allocate(".CRT$XCU")) void (__cdecl* exotic_regp_ ## NAME)(void) \
+	__declspec(allocate(".CRT$XCU")) static void (__cdecl* exotic_regp_ ## NAME)(void) \
 		= exotic_reg_ ## NAME; \
 	static void __cdecl exotic_reg_ ## NAME (void) \
 	{ \
@@ -259,7 +259,8 @@ struct exotic_hook_registrar
 #  pragma section(".CRT$XCU", read)
 #  define EXO_REGISTER_HOOK(KIND) \
 	static void __cdecl exotic_hook_ctor_ ## KIND (void); \
-	__declspec(allocate(".CRT$XCU")) void (__cdecl* exotic_hook_ctorp_ ## KIND)(void) \
+	/* static: every file with this hook has one, and the CRT runs all of .CRT$XCU. */ \
+	__declspec(allocate(".CRT$XCU")) static void (__cdecl* exotic_hook_ctorp_ ## KIND)(void) \
 		= exotic_hook_ctor_ ## KIND; \
 	static void __cdecl exotic_hook_ctor_ ## KIND (void) \
 	{ \
