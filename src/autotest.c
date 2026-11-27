@@ -538,8 +538,46 @@ static int exotic_option(const char* arg, const char* name, const char** value)
 }
 
 
+#ifdef _MSC_VER
+#include <crtdbg.h>
+#include <stdint.h>
+#include <wchar.h>
+#include <windows.h>
+
+/*
+ * The CRT answers a bad argument, an assertion or abort() with a dialog box, and
+ * on a machine nobody is watching a dialog is a test that never ends. Said on
+ * stderr instead, and the process ends: a failure with a reason, not a timeout.
+ */
+static void exotic_invalid_parameter(const wchar_t* expression, const wchar_t* function,
+                                     const wchar_t* file, unsigned int line, uintptr_t reserved)
+{
+	(void) reserved;
+	fwprintf(stderr, L"invalid parameter to a C runtime function: %ls in %ls (%ls:%u)\n",
+	         expression ? expression : L"?", function ? function : L"?",
+	         file ? file : L"?", line);
+	fflush(stderr);
+	abort();
+}
+
+static void exotic_no_dialogs(void)
+{
+	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+	_set_invalid_parameter_handler(exotic_invalid_parameter);
+	for (int type = 0; type < _CRT_ERRCNT; type++)
+	{
+		_CrtSetReportMode(type, _CRTDBG_MODE_FILE);
+		_CrtSetReportFile(type, _CRTDBG_FILE_STDERR);
+	}
+}
+#endif
+
 int exotic_initialize(struct exotic_handle* handle, int argc, char** argv)
 {
+#ifdef _MSC_VER
+	exotic_no_dialogs();
+#endif
 	const char* program = (argc > 0 && argv && argv[0]) ? argv[0] : "autotest";
 	const char* value;
 	int n;
